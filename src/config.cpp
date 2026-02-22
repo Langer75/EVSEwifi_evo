@@ -13,9 +13,9 @@ bool ICACHE_FLASH_ATTR EvseWiFiConfig::loadConfig(String givenConfig) {
         jsonString = givenConfig;
     }
     else {
-        //SPIFFS.begin();
+        //LittleFS.begin();
         Serial.println("loadConfig: no config string given -> check config file");
-        File configFile = SPIFFS.open("/config.json", "r");
+        File configFile = LittleFS.open("/config.json", "r");
         #ifdef ESP8266
         if (!configFile) {
             Serial.println("loading config file failed");
@@ -36,7 +36,7 @@ bool ICACHE_FLASH_ATTR EvseWiFiConfig::loadConfig(String givenConfig) {
                 jsonString += char(configFile.read());
             }
         }
-        //SPIFFS.end();
+        //LittleFS.end();
     }
 
     DynamicJsonDocument jsonDoc(2000);
@@ -108,6 +108,12 @@ bool ICACHE_FLASH_ATTR EvseWiFiConfig::loadConfig(String givenConfig) {
         systemConfig.language = "en";
     }
     systemConfig.adminpwd = strdup(jsonDoc["system"]["adminpwd"]);
+    if (jsonDoc["system"].containsKey("webAuth")) {
+        systemConfig.webAuth = jsonDoc["system"]["webAuth"];
+    }
+    else {
+        systemConfig.webAuth = true;
+    }
     systemConfig.wsauth = jsonDoc["system"]["wsauth"];
     systemConfig.debug = jsonDoc["system"]["debug"];
     systemConfig.maxinstall = jsonDoc["system"]["maxinstall"];
@@ -230,8 +236,8 @@ bool ICACHE_FLASH_ATTR EvseWiFiConfig::loadConfiguration() {
     return true;
 }
 bool ICACHE_FLASH_ATTR EvseWiFiConfig::printConfigFile() {
-    //SPIFFS.begin();
-    File configFile = SPIFFS.open("/config.json", "r");
+    //LittleFS.begin();
+    File configFile = LittleFS.open("/config.json", "r");
     if (!configFile) {
         return false;
     }
@@ -246,7 +252,7 @@ bool ICACHE_FLASH_ATTR EvseWiFiConfig::printConfigFile() {
     Serial.println(F("[ INFO ] Config File: "));
     serializeJsonPretty(jsonDoc, Serial);
     Serial.println();
-    //SPIFFS.end();
+    //LittleFS.end();
     return true;
 }
 bool ICACHE_FLASH_ATTR EvseWiFiConfig::printConfig() {
@@ -388,6 +394,7 @@ String ICACHE_FLASH_ATTR EvseWiFiConfig::getConfigJson() {
     systemItem["hostnm"] = this->getSystemHostname();
     systemItem["language"] = this->getSystemLanguage();
     systemItem["adminpwd"] = this->getSystemPass();
+    systemItem["webAuth"] = this->getSystemWebAuth();
     systemItem["wsauth"] = this->getSystemWsauth();
     systemItem["debug"] = this->getSystemDebug();
     systemItem["maxinstall"] = this->getSystemMaxInstall();
@@ -454,7 +461,7 @@ bool ICACHE_FLASH_ATTR EvseWiFiConfig::checkUpdateConfig(String jsonString, bool
     else if (jsonDoc["evse"][0]["alwaysactive"] == true && this->getEvseAlwaysActive(0) == false) { //Switch to AA
         Serial.println("[ SYSTEM ] Switched from Normal Mode to AA/Remote -> going to check timer.json...");
         bool updateTimerFile = false;
-        File timerFile = SPIFFS.open("/timer.json", "r");
+        File timerFile = LittleFS.open("/timer.json", "r");
         if (!timerFile) {
             Serial.println("[ ERR ] Timer File does not exist");
         }
@@ -478,8 +485,8 @@ bool ICACHE_FLASH_ATTR EvseWiFiConfig::checkUpdateConfig(String jsonString, bool
                 }
             }
             if (updateTimerFile) {
-                SPIFFS.remove("/timer.json");
-                File timerFile2 = SPIFFS.open("/timer.json", "w");
+                LittleFS.remove("/timer.json");
+                File timerFile2 = LittleFS.open("/timer.json", "w");
                 if (!timerFile2) {
                     Serial.println("[ ERR ] Cannot write timer file");
                     return false;
@@ -507,26 +514,33 @@ bool ICACHE_FLASH_ATTR EvseWiFiConfig::updateConfig(String jsonString) {
     return false;
 }
 bool ICACHE_FLASH_ATTR EvseWiFiConfig::saveConfigFile(String jsonString) {
+    yield(); // Feed watchdog before heavy JSON operations
     DynamicJsonDocument jsonDoc(1800);
     DeserializationError error = deserializeJson(jsonDoc, jsonString);
     if (error) return false;
+    
+    yield(); // Feed watchdog after JSON parsing
 
-    //SPIFFS.begin();
-    File configFile = SPIFFS.open("/config.json", "w+");
+    //LittleFS.begin();
+    File configFile = LittleFS.open("/config.json", "w+");
     if (configFile) {
         if (jsonDoc.containsKey("command")) {
             jsonDoc.remove("command");
         }
+        yield(); // Feed watchdog before serialization
         serializeJsonPretty(jsonDoc, configFile);
+        yield(); // Feed watchdog after serialization
         configFile.close();
+        yield(); // Feed watchdog after file close
 
         //Check config file exists
-        configFile = SPIFFS.open("/config.json", "r");
+        configFile = LittleFS.open("/config.json", "r");
         if (configFile) {
             if (systemConfig.debug) {
                 Serial.println("[ SYSTEM ] New config file created:");
                 while (configFile.available()) {
                     Serial.write(configFile.read());
+                    yield(); // Feed watchdog during serial output
                 }
                 Serial.println("[ SYSTEM ] End of new config file");
             }
@@ -534,11 +548,12 @@ bool ICACHE_FLASH_ATTR EvseWiFiConfig::saveConfigFile(String jsonString) {
                 Serial.println("[ SYSTEM ] New config file created");
             }
             configFile.close();
-            //SPIFFS.end();
+            yield(); // Feed watchdog before return
+            //LittleFS.end();
             return true;
         }
     }
-    //SPIFFS.end();
+    //LittleFS.end();
     return false;
 }
 uint8_t ICACHE_FLASH_ATTR EvseWiFiConfig::getSystemConfigVersion() {
@@ -606,7 +621,7 @@ uint16_t ICACHE_FLASH_ATTR EvseWiFiConfig::getMeterImpKwh(uint8_t meterId) {
     if (meterConfig[meterId].kwhimp) return meterConfig[meterId].kwhimp;
     return 1000;
 }
-uint16_t ICACHE_RAM_ATTR EvseWiFiConfig::getMeterImpLen(uint8_t meterId) {
+uint16_t EvseWiFiConfig::getMeterImpLen(uint8_t meterId) {
     if (meterConfig[meterId].implen) return (meterConfig[meterId].implen);
     return 30;
 }
@@ -677,6 +692,9 @@ const char * ICACHE_FLASH_ATTR EvseWiFiConfig::getSystemLanguage() {
 const char * ICACHE_FLASH_ATTR EvseWiFiConfig::getSystemPass() {
     if (systemConfig.adminpwd) return systemConfig.adminpwd;
     return "adminadmin";
+}
+bool ICACHE_FLASH_ATTR EvseWiFiConfig::getSystemWebAuth() {
+    return systemConfig.webAuth;
 }
 bool ICACHE_FLASH_ATTR EvseWiFiConfig::getSystemWsauth() {
     return systemConfig.wsauth;

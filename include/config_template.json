@@ -39,6 +39,7 @@
   "system": {
     "hostnm": "evse-wifi",
     "adminpwd": "adminadmin",
+    "webAuth": true,
     "wsauth": true,
     "debug": false,
     "maxinstall": 16,

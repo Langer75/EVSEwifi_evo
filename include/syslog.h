@@ -10,8 +10,9 @@
 
 #ifdef ESP8266
 #include <FS.h>
+#include <LittleFS.h>
 #else
-#include <SPIFFS.h>
+#include <LittleFS.h>
 #endif
 
 class Syslog {

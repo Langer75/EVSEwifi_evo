@@ -136,7 +136,7 @@
     </div>
   </div>
   <!-- Login Container -->
-  <div class="container text-center" id="loginContent" style="display: block">
+  <div class="container text-center" id="loginContent" style="display: none">
     <div class="header clearfix">
       <h3 class="text-muted">EVSE-WiFi</h3>
     </div>
@@ -146,10 +146,10 @@
           <form id="loginForm" method="GET" onsubmit="login(); return false">
             <div class="form-group">
               <label for="password" class="control-label">Password</label>
-              <input type="password" class="form-control" id="password" name="password" value="" required="" autofocus
+              <input type="password" class="form-control" id="password" value="" required="" autofocus
                 title="Please enter your password" style="font-size:16px">
             </div>
-            <button type="submit" class="btn btn-success btn-sm">Login</button>
+            <button type="button" class="btn btn-success btn-sm" onclick="login()">Login</button>
           </form>
         </div>
       </div>
@@ -193,6 +193,10 @@
             <th><span class="glyphicon glyphicon-signal"></span>&nbsp;&nbsp;<object class="ec_power"></object></th>
             <td id="evse_current" class="text-right"></td>
           </tr>
+          <tr style="transition:0.3s" onclick="showPhasesModal()">
+            <th><span class="glyphicon glyphicon-transfer"></span>&nbsp;&nbsp;<object class="ec_phases">Phases</object></th>
+            <td id="evse_phases" class="text-right"></td>
+          </tr>
           <tr style="transition:0.3s">
             <th><span class="glyphicon glyphicon-time"></span>&nbsp;&nbsp;<object class="ec_duration"></object></th>
             <td id="evse_charging_time" class="text-right"></td>
@@ -213,6 +217,29 @@
     </div>
     <div class="hidden" id="evseActive" align=center>
       <button id="buttonDeactivate" type="button" class="btn btn-danger" onclick="deactivateEVSE()"><object class="ec_deactivate"></object></button>
+    </div>
+
+    <!-- Phases Modal -->
+    <div class="modal fade" id="phasesModal" tabindex="-1" role="dialog" aria-labelledby="phasesModalLabel" aria-hidden="true">
+      <div class="modal-dialog" role="document">
+        <div class="modal-content form-horizontal">
+          <div class="modal-header">
+            <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+            <h4 class="modal-title"><object class="ec_phases_modal_title">Set Charging Phases</object></h4>
+          </div>
+          <div class="modal-body text-center">
+            <p id="phasesModalInfo"><object class="phases_select"></object></p>
+            <div style="margin-top:10px">
+              <button id="phasesBtn1" class="btn btn-default" onclick="setPhases(1)">1</button>
+              <button id="phasesBtn2" class="btn btn-default" onclick="setPhases(2)">2</button>
+              <button id="phasesBtn3" class="btn btn-default" onclick="setPhases(3)">3</button>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-dismiss="modal">Close</button>
+          </div>
+        </div>
+      </div>
     </div>
     <footer class="footer">
       <h6 class="text-muted"><a href="https://www.evse-wifi.de" target="_blank">EVSE WiFi</a></h6>
@@ -628,6 +655,12 @@
             <input class="form-control input-sm" placeholder="Password" id="cadminpwd" type="password">
           </span>
           <br>
+        </div>
+        <div class="row form-group">
+          <label data-toggle="tooltip" id="se_gen_webauth_tt" class="col-xs-3"><object class="se_gen_webauth"></object>&nbsp;<span class="glyphicon glyphicon-question-sign"></span></label>
+          <span class="col-xs-9 col-md-5">
+            <input id="webauth" type="checkbox" checked>
+          </span>
         </div>
         <div class="row form-group">
           <label data-toggle="tooltip"

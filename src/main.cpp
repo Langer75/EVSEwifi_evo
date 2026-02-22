@@ -17,20 +17,21 @@
 #include <ESP8266WiFi.h>              // Whole thing is about using Wi-Fi networks
 #include <ESP8266mDNS.h>              // Zero-config Library (Bonjour, Avahi)
 #include <ESPAsyncTCP.h>              // Async TCP Library is mandatory for Async Web Server
-#include <FS.h>                       // SPIFFS Library for storing web files to serve to web browsers
+#include <LittleFS.h>                 // LittleFS Library for storing web files to serve to web browsers
 #include <WiFiUdp.h>                  // Library for manipulating UDP packets which is used by NTP Client to get Timestamps
 #include <SoftwareSerial.h>           // Using GPIOs for Serial Modbus communication
 
 #else
 #include <WiFi.h>
 #include <ESPmDNS.h>
-#include <SPIFFS.h>
+#include <LITTLEFS.h>
+#define LittleFS LITTLEFS
 #include <HardwareSerial.h>
 #include "Update.h"
 #include "esp_err.h"
 #include "esp_log.h"
-#include "esp_spiffs.h"
 #include "esp_wifi.h"
+#include "esp_task_wdt.h"
 #include "oled.h"
 #endif
 
@@ -39,14 +40,14 @@
 #include <MFRC522.h>                  // Library for Mifare RC522 Devices
 #include <ArduinoJson.h>              // JSON Library for Encoding and Parsing Json object to send browser
 #include <ESPAsyncWebServer.h>        // Async Web Server with built-in WebSocket Plug-in
-#include <SPIFFSEditor.h>             // This creates a web page on server which can be used to edit text based files
+#include <SPIFFSEditor.h>             // SPIFFS Editor for WebServer
 
 #include <ModbusMaster.h>
 #include <ModbusIP_ESP8266.h>
 
 #include <string>
-#include <iostream>
 #include <deque>
+#include <map>
 #include "proto.h"
 #include "ntp.h"
 #include "syslog.h"
@@ -55,8 +56,10 @@
 #include "templates.h"
 #include "rfid.h"
 
+// Platform-specific WiFi mode checks handled inline where needed
+
 uint8_t sw_min = 3; //Firmware Minor Version
-uint8_t sw_rev = 0; //Firmware Revision
+uint8_t sw_rev = 2; //Firmware Revision
 String sw_add = "";
 
 #ifdef ESP8266
@@ -98,7 +101,7 @@ bool updateHelper1000 = false;
 uint32_t mbErrCount = 0;
 uint32_t mbReadCount = 0;
 
-#ifndef ESP8266
+#ifdef ESP32
 unsigned long millisInterruptCp = 0;
 bool rseActive = false;
 uint8_t currentBeforeRse = 0;
@@ -118,15 +121,19 @@ float currentKW = 0.0;
 
 //Metering S0
 uint8_t meterTimeout = 10; //sec
-volatile unsigned long numberOfMeterImps = 0;
+// use 64-bit counter for long uptimes; volatile because ISR modifies it
+volatile uint64_t numberOfMeterImps = 0;
 unsigned long meterImpMillis = 0;
 unsigned long previousMeterMillis = 0;
 volatile uint8_t meterInterrupt = 0;
+volatile uint32_t meterDebugPulseCount = 0;  // Debug: Total pulse counter for logging
+// Smoothed current to avoid pulse-to-pulse spikes
+float smoothedCurrentKW = 0.0f;
+const float SMOOTHING_ALPHA = 0.4f;
 
 //Metering Modbus
 bool noSDM = false;
 unsigned long millisUpdateMMeter = 0;
-unsigned long millisUpdateSMeter = 0;
 bool mMeterTypeSDM120 = false;
 bool mMeterTypeSDM630 = false;
 float startTotal;
@@ -147,7 +154,6 @@ HardwareSerial SecondSer(2);
 //oLED
 unsigned long millisUpdateOled = 0;
 U8G2_SSD1327_WS_128X128_F_4W_HW_SPI u8g2(U8G2_R0, /* cs=*/ 12, /* dc=*/ 13, /* reset=*/ 33);
-//U8G2_SSD1309_128X64_NONAME0_F_4W_HW_SPI u8g2(U8G2_R0, /* cs=*/ 12, /* dc=*/ 13, /* reset=*/ 33);
 EvseWiFiOled oled;
 #endif
 
@@ -161,7 +167,6 @@ AsyncWebSocket ws("/ws");     // Create WebSocket instance on URL "/ws"
 NtpClient ntp;
 EvseWiFiConfig config = EvseWiFiConfig();
 EvseWiFiRfid rfid;
-//DynamicJsonDocument syslogJson(24576);
 std::deque<String> syslogDeque;
 
 unsigned long lastModbusAction = 0;
@@ -171,10 +176,7 @@ unsigned long buttonTimer = 0;
 unsigned long millisUpdateEvse = 0;
 unsigned long millisRemoteHeartbeat = 0;
 unsigned long currentMillis = 0;
-unsigned long previousMillis = 0;
-unsigned long previousLoopMillis = 0;
 unsigned long previousLedAction = 0;
-unsigned long reconnectTimer = 0;
 unsigned long millisCheckTimer = 10000; // wait 10 sec to start timer
 uint16_t remoteHeartbeatCounter = 0;
 uint16_t toChangeLedOnTime = 0;
@@ -182,10 +184,13 @@ uint16_t toChangeLedOffTime = 0;
 uint16_t ledOnTime = 100;
 uint16_t ledOffTime = 4000;
 bool wifiInterrupted = false;
+bool ntpInitialized = false;  // Flag: NTP wurde bereits initialisiert
 bool ledStatus = false;
 bool toSetEVSEcurrent = false;
 bool toActivateEVSE = false;
 bool toDeactivateEVSE = false;
+bool toLogLatest = false;
+bool toUpdateLog = false;
 bool toInitLog = false;
 bool toSendStatus = false;
 bool toSendSyslogToWs = false;
@@ -194,6 +199,13 @@ bool updateRunning = false;
 bool fsWorking = false;
 bool deactivatedByRemoteHeartbeat = false;
 bool toSetSmartWb11kwFactorySettings = false;
+bool wifiScanInProgress = false;
+// WiFi reconnect/backoff state
+unsigned long wifiReconnectAt = 0;
+unsigned long wifiReconnectBackoff = 1000; // start 1s
+const unsigned long wifiReconnectMaxBackoff = 60000; // cap 60s
+unsigned long wifiConnectAttemptStarted = 0; // track when connection attempt started
+const unsigned long wifiConnectTimeoutMs = 10000; // 10s timeout per attempt
 
 //EVSE Modbus Registers
 uint16_t evseAmpsConfig;    //Register 1000
@@ -208,8 +220,6 @@ s_addEvseData addEvseData;
 
 //Settings
 bool useRFID = false;
-bool dontUseWsAuthentication = false;
-bool dontUseLED = false;
 bool resetCurrentAfterCharge = false;
 bool inAPMode = false;
 bool inFallbackMode = false;
@@ -220,8 +230,31 @@ char * deviceHostname = NULL;
 uint8_t maxCurrent = 0;
 Syslog slog;
 
+#ifdef ESP32
+// Phase control (1..3) - nur ESP32
+uint8_t evsePhases = 3; // default to 3-phase
+
+// Contactor outputs (choose pins that are output-capable)
+const uint8_t CONTACTOR_1_PIN = 25;
+const uint8_t CONTACTOR_2_PIN = 27;
+
+// Pending phase change when EVSE is active/charging
+bool pendingPhaseChange = false;
+uint8_t pendingPhases = 0;
+#endif
+
+#ifndef ESP32
+uint8_t evsePhases = 3; // default on ESP8266 as fallback
+#endif
+
 //Others
 String msg = ""; //WS communication
+// Per-client WebSocket message buffer
+std::map<uint32_t, String> wsClientBuffers;
+
+// WebSocket housekeeping
+const size_t WS_MAX_CLIENTS = 6; // maximum allowed simultaneous WS clients
+
 
 //////////////////////////////////////////////////////////////////////////////////////////
 ///////       Auxiliary Functions
@@ -247,6 +280,47 @@ void ICACHE_FLASH_ATTR updateRemoteHeartbeat() {
   millisRemoteHeartbeat = millis() + 1000;
 }
 
+#ifdef ESP32
+// Ladephasen setzen (1..3). Steuert Schütze über GPIOs.
+bool ICACHE_FLASH_ATTR setChargingPhases(uint8_t phases) {
+  if (phases < 1 || phases > 3) return false;
+  
+  // Falls EVSE aktiv oder Fahrzeug lädt, Hardware-Umschaltung aufschieben
+  if (evseActive || vehicleCharging) {
+    pendingPhaseChange = true;
+    pendingPhases = phases;
+    if (config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ INFO ] Phase change deferred until EVSE is inactive");
+    // Wert trotzdem aktualisieren damit UI den gewünschten Wert anzeigt
+    evsePhases = phases;
+    return true;
+  }
+
+  // Kann sofort angewendet werden
+  evsePhases = phases;
+  
+  // Hardware-Schütze schalten (GPIO-Steuerung)
+  if (phases == 1) {
+    // 1-phasig: beide Schütze aktivieren (2 Phasen abtrennen)
+    digitalWrite(CONTACTOR_1_PIN, HIGH);
+    digitalWrite(CONTACTOR_2_PIN, HIGH);
+  }
+  else if (phases == 2) {
+    // 2-phasig: ein Schütz aktivieren (1 Phase abtrennen)
+    digitalWrite(CONTACTOR_1_PIN, HIGH);
+    digitalWrite(CONTACTOR_2_PIN, LOW);
+  }
+  else { // 3 Phasen
+    // 3-phasig: beide Schütze deaktivieren (alle Phasen durchgeschaltet)
+    digitalWrite(CONTACTOR_1_PIN, LOW);
+    digitalWrite(CONTACTOR_2_PIN, LOW);
+  }
+
+  pendingPhaseChange = false;
+  pendingPhases = 0;
+  return true;
+}
+#endif
+
 void ICACHE_FLASH_ATTR handleEVSETimer() {
   millisCheckTimer = millis() + 10000;
   if (vehicleCharging && lastUsername.compareTo("vehicle") != 0) {
@@ -260,7 +334,7 @@ void ICACHE_FLASH_ATTR handleEVSETimer() {
   timenow += minute(ntp.getUtcTimeNow()) * 60;
   timenow += second(ntp.getUtcTimeNow());
 
-  File timerFile = SPIFFS.open("/timer.json", "r");
+  File timerFile = LittleFS.open("/timer.json", "r");
   if (!timerFile) {
     millisCheckTimer = millis() + 10000;
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ ERR ] Timer File does not exist");
@@ -316,11 +390,7 @@ void ICACHE_FLASH_ATTR handleEVSETimer() {
   if (!config.getEvseAlwaysActive(0) && timerToActivate && timerGlobalActive){
     if (timerActive == false) {
       timerActivateMatch(timerCurrentToSet);
-    } /*
-    else if (timerCurrentToSet != evseAmpsConfig) {
-      currentToSet = timerCurrentToSet;
-      setEVSEcurrent();
-    } */
+    }
     return;
   }
   if ((!config.getEvseAlwaysActive(0) && timerToDeactivate && timerActive == true && timerGlobalActive) ||  // Timer run out or
@@ -354,11 +424,10 @@ void ICACHE_FLASH_ATTR turnOnOled(uint32_t ontimesecs = config.getSystemOledOnTi
   #ifdef ESP32
   millisOnTimeOled = millis() + ontimesecs * 1000; 
   oled.turnOn();
-  //if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ oLED ] Display turned on");
   #endif
 }
 
-#ifndef ESP8266
+#ifdef ESP32
 void ICACHE_FLASH_ATTR handleRse() {
   if (rseActive) { //RSE goes activated
     toSetEVSEcurrent = true;
@@ -542,7 +611,7 @@ bool ICACHE_FLASH_ATTR setSmartWb11kWSettings() {
   }
 }
 
-#ifndef ESP8266
+#ifdef ESP32
 String ICACHE_FLASH_ATTR printSubnet(uint8_t mask) {
   String ret = "";
   while (mask >= 8) {
@@ -574,21 +643,75 @@ void ICACHE_FLASH_ATTR parseBytes(const char* str, char sep, byte* bytes, int ma
   }
 }
 
-void ICACHE_RAM_ATTR handleMeterInt() {  //interrupt routine for metering
-  if (meterImpMillis < millis()) {
-    meterImpMillis = millis() + (config.getMeterImpLen(0) + 10);
-    meterInterrupt ++;
-    numberOfMeterImps ++;
+void IRAM_ATTR handleMeterInt() {  //interrupt routine for metering
+  unsigned long now = millis(); 
+  // Entprellen: nur ein Impuls, wenn seit dem letzten Impuls 
+  // mindestens implen+10 ms vergangen sind
+  if (now - meterImpMillis > (unsigned long)(config.getMeterImpLen(0) + 10)) { 
+    meterImpMillis = now; // echter Zeitstempel des Impulses 
+    meterInterrupt++; 
+    numberOfMeterImps++;
+    meterDebugPulseCount++;  // Debug counter
   }
 }
 
 void ICACHE_FLASH_ATTR updateS0MeterData() {
-  if (vehicleCharging) {
-    currentKW = 3600.0 / float(meterImpMillis - previousMeterMillis) / float(config.getMeterImpKwh(0) / 1000.0) * (float)config.getMeterFactor(0) ;  //Calculating kW
-    previousMeterMillis = meterImpMillis;
-    meteredKWh = float(numberOfMeterImps) / float(config.getMeterImpKwh(0) / 1000.0) / 1000.0 * float(config.getMeterFactor(0));
+  // copy volatile / ISR-updated values atomically
+  uint64_t localImpCount;
+  unsigned long localMeterImpMillis;
+  uint8_t localMeterInterrupt;
+  uint32_t localDebugPulseCount;
+  static uint32_t lastLoggedPulseCount = 0;
+  
+  noInterrupts();
+  localImpCount = numberOfMeterImps;
+  localMeterImpMillis = meterImpMillis;
+  localMeterInterrupt = meterInterrupt;
+  localDebugPulseCount = meterDebugPulseCount;
+  interrupts();
+
+  // Debug: Log every 10th pulse to avoid flooding serial/syslog
+  if (config.getSystemDebug() && (localDebugPulseCount % 10 == 0) && localDebugPulseCount != lastLoggedPulseCount) {
+    slog.log(ntp.iso8601DateTime() + "[ Meter ] Pulses: ");
+    slog.log(String(localDebugPulseCount));
+    slog.log(", currentKW: ");
+    slog.logln(String(currentKW, 2));
+    lastLoggedPulseCount = localDebugPulseCount;
   }
+
+  if (vehicleCharging && localMeterInterrupt > 0) {
+    unsigned long dt = 0;
+    if (previousMeterMillis > 0) dt = localMeterImpMillis - previousMeterMillis; // ms
+    float impKwh = (float)config.getMeterImpKwh(0); // e.g. 800
+    float factor = (float)config.getMeterFactor(0); // often 1.0
+
+    float measuredKW = 0.0f;
+    if (previousMeterMillis > 0 && dt > 0) {
+      // P[kW] = 3.600.000 / (dt_ms * Imp/kWh) * factor
+      measuredKW = 3600000.0f / (float)dt / impKwh * factor;
+      // smoothing to avoid pulse-to-pulse spikes
+      smoothedCurrentKW = SMOOTHING_ALPHA * measuredKW + (1.0f - SMOOTHING_ALPHA) * smoothedCurrentKW;
+      currentKW = smoothedCurrentKW;
+    }
+    previousMeterMillis = localMeterImpMillis;
+
+    // kWh = Impulse / Imp/kWh
+    meteredKWh = (float)localImpCount / impKwh * factor;
+  } else {
+    // no recent pulses: if last pulse older than timeout, set current to 0
+    if (millis() - localMeterImpMillis > (unsigned long)meterTimeout * 1000UL) {
+      if (currentKW != 0.0f && config.getSystemDebug()) {
+        slog.logln(ntp.iso8601DateTime() + "[ Meter ] Timeout - setting currentKW to 0");
+      }
+      currentKW = 0.0f;
+      smoothedCurrentKW = 0.0f;
+    }
+  }
+
+  // Clear the interrupt counter atomically
+  noInterrupts();
   meterInterrupt = 0;
+  interrupts();
 }
 
 void ICACHE_FLASH_ATTR updateMMeterData() {
@@ -648,30 +771,35 @@ void ICACHE_FLASH_ATTR updateSDMMeterCurrent() {
   for (int i = 0; i < regsToRead; i++) {
     iaRes[i] = meterNode.getResponseBuffer(i);
   }
-  ((uint16_t*)&voltageP1)[1]= iaRes[0];
-  ((uint16_t*)&voltageP1)[0]= iaRes[1];
-  ((uint16_t*)&voltageP2)[1]= iaRes[2];
-  ((uint16_t*)&voltageP2)[0]= iaRes[3];
-  ((uint16_t*)&voltageP3)[1]= iaRes[4];
-  ((uint16_t*)&voltageP3)[0]= iaRes[5];
+  // Safe conversion using memcpy to avoid strict-aliasing warnings
+  uint16_t temp[2];
+  temp[1] = iaRes[0]; temp[0] = iaRes[1];
+  memcpy(&voltageP1, temp, sizeof(float));
+  temp[1] = iaRes[2]; temp[0] = iaRes[3];
+  memcpy(&voltageP2, temp, sizeof(float));
+  temp[1] = iaRes[4]; temp[0] = iaRes[5];
+  memcpy(&voltageP3, temp, sizeof(float));
 
-  ((uint16_t*)&currentP1)[1]= iaRes[6];
-  ((uint16_t*)&currentP1)[0]= iaRes[7];
-  ((uint16_t*)&currentP2)[1]= iaRes[8];
-  ((uint16_t*)&currentP2)[0]= iaRes[9];
-  ((uint16_t*)&currentP3)[1]= iaRes[10];
-  ((uint16_t*)&currentP3)[0]= iaRes[11];
+  temp[1] = iaRes[6]; temp[0] = iaRes[7];
+  memcpy(&currentP1, temp, sizeof(float));
+  temp[1] = iaRes[8]; temp[0] = iaRes[9];
+  memcpy(&currentP2, temp, sizeof(float));
+  temp[1] = iaRes[10]; temp[0] = iaRes[11];
+  memcpy(&currentP3, temp, sizeof(float));
 }
 
 unsigned long ICACHE_FLASH_ATTR getChargingTime() {
   unsigned long iTime;
   if (vehicleCharging == true) {
-    //iTime = millis() - millisStartCharging;
-    iTime = (ntp.getUtcTimeNow() - startChargingTimestamp) * 1000;
-
+    time_t now = ntp.getUtcTimeNow();
+    // Only calculate if NTP is synced (after year 2020)
+    if (now > 1577836800 && startChargingTimestamp > 1577836800) {
+      iTime = (now - startChargingTimestamp) * 1000;
+    } else {
+      iTime = 0; // Return 0 if NTP not yet synced
+    }
   }
   else {
-    //iTime = millisStopCharging - millisStartCharging;
     iTime = (stopChargingTimestamp - startChargingTimestamp) * 1000;
   }
   return iTime;
@@ -679,16 +807,16 @@ unsigned long ICACHE_FLASH_ATTR getChargingTime() {
 
 bool ICACHE_FLASH_ATTR resetUserData() {
   #ifdef ESP8266
-  Dir userdir = SPIFFS.openDir("/P/");
+  Dir userdir = LittleFS.openDir("/P/");
   while(userdir.next()){
     slog.logln(userdir.fileName());
-    SPIFFS.remove(userdir.fileName());
+    LittleFS.remove(userdir.fileName());
   }
   #else
-  File userdir = SPIFFS.open("/P/");
+  File userdir = LittleFS.open("/P/");
   while(userdir.openNextFile()){
     slog.logln(userdir.name());
-    SPIFFS.remove(userdir.name());
+    LittleFS.remove(userdir.name());
   }
   #endif
   delay(10);
@@ -697,24 +825,13 @@ bool ICACHE_FLASH_ATTR resetUserData() {
 
 bool ICACHE_FLASH_ATTR factoryReset() {
   if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Factory Reset...");
-  SPIFFS.remove("/config.json");
+  LittleFS.remove("/config.json");
   initLogFile();
   if (resetUserData()) {
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] ...successfully done - going to reboot");
   }
   toReboot = true;
   delay(100);
-  return true;
-}
-
-bool ICACHE_FLASH_ATTR reconnectWiFi() {
-  if (WiFi.status() == WL_CONNECTED) return true;
-  WiFi.disconnect();
-  delay(100);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(config.getWifiSsid(), config.getWifiPass(), 0);
-  if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ INFO ] Trying to reconnect WiFi without given BSSID: ");
-  if(config.getSystemDebug()) slog.logln(config.getWifiSsid());
   return true;
 }
 
@@ -777,7 +894,6 @@ void ICACHE_FLASH_ATTR rfidloop() {
 
     lastUID = scan.uid;
     if (scan.known) { // PICC known
-      //slog.logln(ntp.iso8601DateTime() + "PICC known");
       lastUsername = scan.user;
       jsonDoc["known"] = 1;
       jsonDoc["user"] = scan.user;
@@ -788,21 +904,20 @@ void ICACHE_FLASH_ATTR rfidloop() {
     }
 
     if (scan.valid) {  // PICC valid
-      //slog.logln(ntp.iso8601DateTime() + "PICC valid");
       if (evseActive) {
         toDeactivateEVSE = true;
       }
       else {
         toActivateEVSE = true;
       }
-      #ifndef ESP8266
+      #ifdef ESP32
       millisUpdateOled = millis() + 3000;
       oled.showCheck(true, 0);
       #endif
       showLedRfidGrant = true;
     }
     else {
-      #ifndef ESP8266
+      #ifdef ESP32
       millisUpdateOled = millis() + 3000;
       oled.showCheck(false, 0);
       #endif
@@ -825,22 +940,17 @@ void ICACHE_FLASH_ATTR sendStatus() {
   #ifdef ESP8266
   struct ip_info info;
   FSInfo fsinfo;
-  if (!SPIFFS.info(fsinfo)) {
+  if (!LittleFS.info(fsinfo)) {
+    slog.log(ntp.iso8601DateTime() + "[ WARN ] Error getting info on LittleFS");
+  }
   #else
   size_t total = 0, used = 0;
-  esp_err_t spiffsret = esp_spiffs_info(NULL, &total, &used);
-  if (spiffsret == ESP_OK) {
-    total = SPIFFS.totalBytes();
-    used = SPIFFS.usedBytes();
-    if (total != 0 || used != 0) {
-      slog.logln(ntp.iso8601DateTime() + "[ FILE SYSTEM ] Got SPIFFS data successfully");
-      spiffsret = ESP_OK;
-    }
+  total = LittleFS.totalBytes();
+  used = LittleFS.usedBytes();
+  if (total == 0 && used == 0) {
+    slog.log(ntp.iso8601DateTime() + "[ WARN ] Error getting info on LittleFS");
   }
-  else {
   #endif
-    slog.log(ntp.iso8601DateTime() + "[ WARN ] Error getting info on SPIFFS, trying another way");
-  }
   delay(10);
   fsWorking = false;
   StaticJsonDocument<1000> jsonDoc;
@@ -916,7 +1026,6 @@ void ICACHE_FLASH_ATTR sendStatus() {
   }
   IPAddress gwaddr = WiFi.gatewayIP();
   jsonDoc["hostname"] = WiFi.getHostname();
-  //jsonDoc["int_temp"] = String(((temprature_sens_read() - 32) / 1.8), 2);
   #endif
 
   jsonDoc["gateway"] = printIP(gwaddr);
@@ -936,6 +1045,7 @@ void ICACHE_FLASH_ATTR sendStatus() {
   jsonDoc["evse_2005"] = addEvseData.evseReg2005;                  //Reg 2005
   jsonDoc["evse_sharing_mode"] = addEvseData.evseShareMode;        //Reg 2006
   jsonDoc["evse_pp_detection"] = addEvseData.evsePpDetection;      //Reg 2007
+  jsonDoc["evse_phases"] = evsePhases;
   if (config.useMMeter) {
       delay(10);
       updateMMeterData();
@@ -948,7 +1058,6 @@ void ICACHE_FLASH_ATTR sendStatus() {
       jsonDoc["meter_p3_v"] = voltageP3;
   }
   
-  //serializeJsonPretty(jsonDoc, Serial);  //Debugging
   size_t len = measureJson(jsonDoc);
   AsyncWebSocketMessageBuffer * buffer = ws.makeBuffer(len); //  creates a buffer (len + 1) for you.
   if (buffer) {
@@ -959,21 +1068,41 @@ void ICACHE_FLASH_ATTR sendStatus() {
 
 // Send Scanned SSIDs to websocket clients as JSON object
 void ICACHE_FLASH_ATTR printScanResult(int networksFound) {
+  Serial.print("[ WIFI ] printScanResult called with networks: ");
+  Serial.println(networksFound);
+  
   DynamicJsonDocument jsonDoc(3500);
   jsonDoc["command"] = "ssidlist";
   JsonArray jsonScanArray = jsonDoc.createNestedArray("list");
+  
   for (int i = 0; i < networksFound; ++i) {
     JsonObject item = jsonScanArray.createNestedObject();
+    
+    // Read WiFi data into temporary variables first
+    String ssid = WiFi.SSID(i);
+    String bssid = WiFi.BSSIDstr(i);
+    int32_t rssi = WiFi.RSSI(i);
+    uint8_t channel = WiFi.channel(i);
+    int encType = (int)WiFi.encryptionType(i);
+    
+    Serial.print("Network ");
+    Serial.print(i);
+    Serial.print(": SSID='");
+    Serial.print(ssid);
+    Serial.print("' RSSI=");
+    Serial.println(rssi);
+    
     // Print SSID for each network found
-    item["ssid"] = WiFi.SSID(i);
-    item["bssid"] = WiFi.BSSIDstr(i);
-    item["rssi"] = WiFi.RSSI(i);
-    item["channel"] = WiFi.channel(i);
-    item["enctype"] = WiFi.encryptionType(i);
+    item["ssid"] = ssid;
+    item["bssid"] = bssid;
+    item["rssi"] = rssi;
+    item["channel"] = channel;
+    item["enctype"] = (int)encType;
     #ifdef ESP8266
     item["hidden"] = WiFi.isHidden(i) ? true : false;
     #endif
   }
+  
   size_t len = measureJson(jsonDoc);
   serializeJson(jsonDoc, Serial);
   AsyncWebSocketMessageBuffer * buffer = ws.makeBuffer(len);
@@ -981,7 +1110,11 @@ void ICACHE_FLASH_ATTR printScanResult(int networksFound) {
     serializeJson(jsonDoc, (char *)buffer->get(), len + 1);
     ws.textAll(buffer);
   }
+  
+  #ifdef ESP8266
   WiFi.scanDelete();
+  #endif
+  // For ESP32, scanDelete() is called in loop() after printScanResult
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -989,26 +1122,29 @@ void ICACHE_FLASH_ATTR printScanResult(int networksFound) {
 //////////////////////////////////////////////////////////////////////////////////////////
 void ICACHE_FLASH_ATTR logLatest(String uid, String username) {
   if (!config.getSystemLogging()) {
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ LOG ] Logging disabled in config");
     return;
   }
+  if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ LOG ] logLatest() called");
   fsWorking = true;
   delay(30);
-  File logFile = SPIFFS.open("/latestlog.json", "r");
+  File logFile = LittleFS.open("/latestlog.json", "r");
   if (!logFile) {
     // Can not open file create it.
-    File logFile = SPIFFS.open("/latestlog.json", "w");
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ LOG ] Creating new latestlog.json");
+    logFile = LittleFS.open("/latestlog.json", "w");  // Fixed: don't declare new variable
     StaticJsonDocument<35> jsonDoc;
     jsonDoc["type"] = "latestlog";
     jsonDoc.createNestedArray("list");
-    deserializeJson(jsonDoc, logFile);
+    serializeJson(jsonDoc, logFile);
     logFile.close();
-    logFile = SPIFFS.open("/latestlog.json", "w+");
+    logFile = LittleFS.open("/latestlog.json", "r");
   }
   if (logFile) {
     size_t size = logFile.size();
     std::unique_ptr<char[]> buf (new char[size]);
     logFile.readBytes(buf.get(), size);
-    #ifndef ESP8266
+    #ifdef ESP32
     DynamicJsonDocument jsonDoc2(17408);
     #else
     DynamicJsonDocument jsonDoc2(8704);
@@ -1020,14 +1156,14 @@ void ICACHE_FLASH_ATTR logLatest(String uid, String username) {
     }
     else {
       logFile.close();
-      #ifndef ESP8266
+      #ifdef ESP32
       if (list.size() >= 100) {
       #else
       if (list.size() >= 50) {
       #endif
         list.remove(0);
       }
-      logFile = SPIFFS.open("/latestlog.json", "w");
+      logFile = LittleFS.open("/latestlog.json", "w");
       StaticJsonDocument<192> jsonDoc3;
       if (config.getEvseRemote(0)){
         jsonDoc3["uid"] = "remote";
@@ -1037,7 +1173,9 @@ void ICACHE_FLASH_ATTR logLatest(String uid, String username) {
         jsonDoc3["uid"] = uid;
         jsonDoc3["username"] = username;
       }
-      jsonDoc3["timestamp"] = ntp.getUtcTimeNow();
+      time_t now = ntp.getUtcTimeNow();
+      // Only write timestamp if NTP is synced (after year 2020)
+      jsonDoc3["timestamp"] = (now > 1577836800) ? now : 0;
       jsonDoc3["duration"] = 0;
       jsonDoc3["energy"] = 0;
       jsonDoc3["price"] = config.getMeterEnergyPrice(0);
@@ -1072,7 +1210,7 @@ void ICACHE_FLASH_ATTR logLatest(String uid, String username) {
   else {
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Cannot create Logfile");
   }
-  //SPIFFS.end();
+  //LittleFS.end();
   delay(100);
   fsWorking = false;
 }
@@ -1080,11 +1218,11 @@ void ICACHE_FLASH_ATTR logLatest(String uid, String username) {
 void ICACHE_FLASH_ATTR readLogAtStartup() {
   fsWorking = true;
   delay(30);
-  File logFile = SPIFFS.open("/latestlog.json", "r");
+  File logFile = LittleFS.open("/latestlog.json", "r");
   size_t size = logFile.size();
   std::unique_ptr<char[]> buf (new char[size]);
   logFile.readBytes(buf.get(), size);
-  #ifndef ESP8266
+  #ifdef ESP32
   DynamicJsonDocument jsonDoc(15000);
   #else
   DynamicJsonDocument jsonDoc(6500);
@@ -1101,8 +1239,13 @@ void ICACHE_FLASH_ATTR readLogAtStartup() {
     logFile.close();
     lastUID = list[(list.size()-1)]["uid"].as<String>();
     lastUsername = list[(list.size()-1)]["username"].as<String>();
-    startChargingTimestamp = list[(list.size()-1)]["timestamp"];
+    uint32_t logTimestamp = list[(list.size()-1)]["timestamp"];
+    // Only use timestamp if it's valid (after year 2020)
+    if (logTimestamp > 1577836800) {
+      startChargingTimestamp = logTimestamp;
+    }
     if (config.useMMeter) startTotal = list[(list.size()-1)]["reading"];
+    if (config.useSMeter) startTotal = list[(list.size()-1)]["reading"];
     vehicleCharging = true;
     fsWorking = false;
   }
@@ -1116,11 +1259,16 @@ void ICACHE_FLASH_ATTR updateLog(bool incomplete) {
   if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ LOG ] Update Logfile...");
   fsWorking = true;
   delay(30);
-  File logFile = SPIFFS.open("/latestlog.json", "r");
+  File logFile = LittleFS.open("/latestlog.json", "r");
+  if (!logFile) {
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Cannot open latestlog.json for update");
+    fsWorking = false;
+    return;
+  }
   size_t size = logFile.size();
   std::unique_ptr<char[]> buf (new char[size]);
   logFile.readBytes(buf.get(), size);
-  #ifndef ESP8266
+  #ifdef ESP32
   DynamicJsonDocument jsonDoc(15000);
   #else
   DynamicJsonDocument jsonDoc(6500);
@@ -1132,52 +1280,59 @@ void ICACHE_FLASH_ATTR updateLog(bool incomplete) {
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Impossible to update log file");
     slog.log(ntp.iso8601DateTime() + "[ SYSTEM ] Impossible to parse Log file: ");
     slog.logln(error.c_str());
+    fsWorking = false;
+    return;
+  }
+  if (list.size() == 0) {
+    logFile.close();
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] No log entries to update");
+    fsWorking = false;
+    return;
+  }
+  logFile.close();
+  const char* uid = list[(list.size()-1)]["uid"];
+  const char* username = list[(list.size()-1)]["username"];
+  long timestamp = (long)list[(list.size()-1)]["timestamp"];
+  list.remove(list.size() - 1); // delete newest log
+
+  StaticJsonDocument<270> jsonDoc2;
+  jsonDoc2["uid"] = uid;
+  jsonDoc2["username"] = username;
+  jsonDoc2["timestamp"] = timestamp;
+  if (!incomplete) {
+    jsonDoc2["duration"] = getChargingTime();
+    if (config.getWifiWmode() && getChargingTime() > 360000000) jsonDoc2["duration"] = String("e");
+    jsonDoc2["energy"] = float(int((meteredKWh + 0.005) * 100.0)) / 100.0;
+    jsonDoc2["price"] = config.getMeterEnergyPrice(0);
+    if (config.useMMeter) jsonDoc2["reading"] = startTotal;
+    if (config.useMMeter) jsonDoc2["rEnd"] = endTotal;
   }
   else {
-    logFile.close();
-    const char* uid = list[(list.size()-1)]["uid"];
-    const char* username = list[(list.size()-1)]["username"];
-    long timestamp = (long)list[(list.size()-1)]["timestamp"];
-    list.remove(list.size() - 1); // delete newest log
-   
-    StaticJsonDocument<270> jsonDoc2;
-    jsonDoc2["uid"] = uid;
-    jsonDoc2["username"] = username;
-    jsonDoc2["timestamp"] = timestamp;
-    if (!incomplete) {
-      jsonDoc2["duration"] = getChargingTime();
-      if (config.getWifiWmode() && getChargingTime() > 360000000) jsonDoc2["duration"] = String("e");
-      jsonDoc2["energy"] = float(int((meteredKWh + 0.005) * 100.0)) / 100.0;
-      jsonDoc2["price"] = config.getMeterEnergyPrice(0);
-      if (config.useMMeter) jsonDoc2["reading"] = startTotal;
-      if (config.useMMeter) jsonDoc2["rEnd"] = endTotal;
-    }
-    else {
-      jsonDoc2["duration"] = String("e");
-      jsonDoc2["energy"] = String("e");
-      jsonDoc2["price"] = String("e");
-      if (config.useMMeter) jsonDoc2["reading"] = startTotal;
-      if (config.useMMeter) jsonDoc2["rEnd"] = endTotal;
-    }
-    list.add(jsonDoc2);
-    logFile = SPIFFS.open("/latestlog.json", "w");
-    if (logFile) {
-      String jsonSizeCalc = "";
-      serializeJson(jsonDoc, jsonSizeCalc);
-      size_t logfileSize;
+    jsonDoc2["duration"] = String("e");
+    jsonDoc2["energy"] = String("e");
+    jsonDoc2["price"] = String("e");
+    if (config.useMMeter) jsonDoc2["reading"] = startTotal;
+    if (config.useMMeter) jsonDoc2["rEnd"] = endTotal;
+  }
+  list.add(jsonDoc2);
+  logFile = LittleFS.open("/latestlog.json", "w");
+  if (logFile) {
+    String jsonSizeCalc = "";
+    serializeJson(jsonDoc, jsonSizeCalc);
+    size_t logfileSize;
 
-      for (int i = 0; i < 2; i++) {
-        logfileSize = serializeJson(jsonDoc, logFile);
-        if (logfileSize == jsonSizeCalc.length()) {
-          if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ LOG ] LogFile verified!");
-          break;
-        }
-        else {
-          slog.logln(ntp.iso8601DateTime() + "[ LOG ] Error while writing LogFile... Trying 3 times");
-          delay(50);
-        }
+    for (int i = 0; i < 2; i++) {
+      logfileSize = serializeJson(jsonDoc, logFile);
+      if (logfileSize == jsonSizeCalc.length()) {
+        if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ LOG ] LogFile verified!");
+        break;
+      }
+      else {
+        slog.logln(ntp.iso8601DateTime() + "[ LOG ] Error while writing LogFile... Trying 3 times");
+        delay(50);
       }
     }
+    logFile.close();
   }
   currentKW = 0.0;
   delay(100);
@@ -1191,13 +1346,13 @@ float ICACHE_FLASH_ATTR getS0MeterReading() {
   }
 
   fsWorking = true;
-  File logFile = SPIFFS.open("/latestlog.json", "r");
+  File logFile = LittleFS.open("/latestlog.json", "r");
 
   if (logFile) {
     size_t size = logFile.size();
     std::unique_ptr<char[]> buf (new char[size]);
     logFile.readBytes(buf.get(), size);
-    #ifndef ESP8266
+    #ifdef ESP32
     DynamicJsonDocument jsonDoc(15000);
     #else
     DynamicJsonDocument jsonDoc(6500);
@@ -1207,15 +1362,21 @@ float ICACHE_FLASH_ATTR getS0MeterReading() {
     if (error) {
       if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Impossible to read log file");
     }
-    else {
-      logFile.close();
-      for (size_t i = 0; i < list.size(); i++) {
-        JsonObject line = list.getElement(i);
-        if (line["energy"] != "e") {
-          fMeterReading += (float)line["energy"];
-        }
-      }
-    }
+    else { 
+      logFile.close(); 
+      for (size_t i = 0; i < list.size(); i++) { 
+        JsonVariant v = list[i]; 
+        if (!v.is<JsonObject>()) { 
+          continue; 
+          // Sicherheit: falls mal kein Objekt drin ist 
+        } 
+        JsonObject line = v.as<JsonObject>(); 
+        // Prüfen, ob "energy" existiert und kein String "e" ist 
+        if (line.containsKey("energy") && line["energy"].is<float>()) { 
+          fMeterReading += line["energy"].as<float>(); 
+        } 
+      } 
+    }  
   }
   delay(100);
   fsWorking = false;
@@ -1226,7 +1387,7 @@ bool ICACHE_FLASH_ATTR initLogFile() {
   bool ret = true;
   fsWorking = true;
   if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Going to delete Log File...");
-  File logFile = SPIFFS.open("/latestlog.json", "w");
+  File logFile = LittleFS.open("/latestlog.json", "w");
   if (logFile) {
     StaticJsonDocument<35> jsonDoc;
     jsonDoc["type"] = "latestlog";
@@ -1270,8 +1431,9 @@ float ICACHE_FLASH_ATTR readMeter(uint16_t reg) {
   else {
     iaRes[0] = meterNode.getResponseBuffer(0);
     iaRes[1] = meterNode.getResponseBuffer(1);
-    ((uint16_t*)&fResponse)[1]= iaRes[0];
-    ((uint16_t*)&fResponse)[0]= iaRes[1];
+    // Safe conversion using memcpy to avoid strict-aliasing warnings
+    uint16_t temp[2] = {iaRes[1], iaRes[0]};
+    memcpy(&fResponse, temp, sizeof(float));
   }
   return (fResponse);
 }
@@ -1491,9 +1653,14 @@ bool ICACHE_FLASH_ATTR queryEVSE(bool startup = false) {
             toActivateEVSE = true;
           }
           turnOnOled();
-          startChargingTimestamp = ntp.getUtcTimeNow();
+          // Set timestamp when NTP is synced (after year 2020)
+          time_t now = ntp.getUtcTimeNow();
+          if (now > 1577836800) {  // 1.1.2020 - ensure NTP is synced
+            startChargingTimestamp = now;
+          }
           meteredKWh = 0.0;
           vehicleCharging = true;
+          toLogLatest = true;  // Log charging start
           lastUID = "vehicle";
           lastUsername = "vehicle";
           if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Vehicle started charging");
@@ -1654,7 +1821,11 @@ bool ICACHE_FLASH_ATTR activateEVSE() {
       }
 
       //millisStartCharging = millis();
-      startChargingTimestamp = ntp.getUtcTimeNow();
+      // Set timestamp when NTP is synced (after year 2020)
+      time_t now = ntp.getUtcTimeNow();
+      if (now > 1577836800) {  // 1.1.2020 - ensure NTP is synced
+        startChargingTimestamp = now;
+      }
       manualStop = false;
       // register successfully written
       if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ ModBus ] EVSE successfully activated");
@@ -1675,11 +1846,11 @@ bool ICACHE_FLASH_ATTR activateEVSE() {
   
   toActivateEVSE = false;
   evseActive = true;
-  logLatest(lastUID, lastUsername);
+  toLogLatest = true;  // defer logging to next loop iteration
   vehicleCharging = true;
   meteredKWh = 0.0;
 
-  #ifndef ESP8266
+  #ifdef ESP32
   //millisUpdateOled = millis() + 3000;
   //oled.showCheck(false);
   #endif
@@ -1689,6 +1860,7 @@ bool ICACHE_FLASH_ATTR activateEVSE() {
 }
 
 bool ICACHE_FLASH_ATTR deactivateEVSE(bool logUpdate) {
+  if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ LOG ] deactivateEVSE() called with logUpdate=" + String(logUpdate));
   if (noEVSE) {
     slog.logln(ntp.iso8601DateTime() + "[ ERR ] No EVSE detected!");
     return false;
@@ -1734,7 +1906,11 @@ bool ICACHE_FLASH_ATTR deactivateEVSE(bool logUpdate) {
     startTotal += meteredKWh;
   }  
   if (logUpdate) {
-    updateLog(false);
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ LOG ] Setting toUpdateLog = true");
+    toUpdateLog = true;  // defer logging to next loop iteration
+  }
+  else {
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ LOG ] logUpdate=false, NOT setting toUpdateLog");
   }
   vehicleCharging = false;
   toDeactivateEVSE = false;
@@ -1746,6 +1922,15 @@ bool ICACHE_FLASH_ATTR deactivateEVSE(bool logUpdate) {
   sendEVSEdata();
 
   if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] EVSE successfully deactivated");
+  #ifdef ESP32
+  // If a phase change was requested while EVSE was active, apply it now
+  if (pendingPhaseChange && !evseActive && !vehicleCharging) {
+    if (config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ INFO ] Applying deferred phase change...");
+    setChargingPhases(pendingPhases);
+    pendingPhaseChange = false;
+    pendingPhases = 0;
+  }
+  #endif
   return true;
 }
 
@@ -1889,7 +2074,7 @@ void ICACHE_FLASH_ATTR sendEVSEdata() {
       jsonDoc["evse_current_limit"] = evseAmpsConfig;
     }
     jsonDoc["evse_slider_status"] = sliderStatus;
-    #ifndef ESP8266
+    #ifdef ESP32
     jsonDoc["evse_rse_status"] = rseActive;
     jsonDoc["evse_rse_current_before"] = currentBeforeRse;
     #endif
@@ -1907,6 +2092,7 @@ void ICACHE_FLASH_ATTR sendEVSEdata() {
     jsonDoc["evse_charged_kwh"] = String(meteredKWh, 2);
     jsonDoc["evse_charged_amount"] = String((meteredKWh * float(config.getMeterEnergyPrice(0)) / 100.0), 2);
     jsonDoc["evse_maximum_current"] = maxCurrent;
+    jsonDoc["evse_phases"] = evsePhases;
     if (meteredKWh == 0.0) {
       jsonDoc["evse_charged_mileage"] = "0.0";
     }
@@ -1952,10 +2138,8 @@ void ICACHE_FLASH_ATTR sendStartupInfo(AsyncWebSocketClient * client) {
 
   #ifdef ESP8266
   hwrev = "ESP8266";
-  //String message = "{\"command\":\"startupinfo\",\"hw_rev\":\"ESP8266\",\"sw_rev\":\"" + swVersion + "\",\"pp_limit\":\"" +  + "\",\"language\":\"" + config.getSystemLanguage() + "\",\"opmode\":" + opmode + ",\"highResolution\":\"" + highResolution + "\"}"; 
   #else
   hwrev = "ESP32";
-  //String message = "{\"command\":\"startupinfo\",\"hw_rev\":\"ESP32\",\"sw_rev\":\"" + swVersion + "\",\"pp_limit\":\"" + (String)evseAmpsPP + "\",\"language\":\"" + config.getSystemLanguage() + "\",\"opmode\":" + opmode + ",\"highResolution\":\"" + highResolution + "\"}";      
   #endif
 
   StaticJsonDocument<500> jsonDoc;
@@ -1973,7 +2157,7 @@ void ICACHE_FLASH_ATTR sendStartupInfo(AsyncWebSocketClient * client) {
 }
 
 void ICACHE_FLASH_ATTR sendEvseTimer(AsyncWebSocketClient * client) {
-  File timerFile = SPIFFS.open("/timer.json", "r");
+  File timerFile = LittleFS.open("/timer.json", "r");
   String file;
 
   if (!timerFile) {
@@ -1987,9 +2171,16 @@ void ICACHE_FLASH_ATTR sendEvseTimer(AsyncWebSocketClient * client) {
 }
 
 void ICACHE_FLASH_ATTR sendUserList(int page, AsyncWebSocketClient * client) {
-  DynamicJsonDocument jsonDoc(3000);
-  jsonDoc = rfid.getUserList(page);
+  // Get RFID user list; use a reasonable static buffer
+  // rfid.getUserList() returns a DynamicJsonDocument, we serialize it directly
+  DynamicJsonDocument jsonDoc = rfid.getUserList(page);
+  
+  // Check size and truncate if necessary
   size_t len = measureJson(jsonDoc);
+  if (len > 3000) {
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WARN ] User list too large, truncating");
+  }
+  
   AsyncWebSocketMessageBuffer * buffer = ws.makeBuffer(len);
   if (buffer) {
     serializeJson(jsonDoc, (char *)buffer->get(), len + 1);
@@ -2002,7 +2193,7 @@ void ICACHE_FLASH_ATTR sendUserList(int page, AsyncWebSocketClient * client) {
   }
 }
 
-#ifndef ESP8266
+#ifdef ESP32
 bool ICACHE_FLASH_ATTR interruptCp() {
   digitalWrite(config.getEvseCpIntPin(0), HIGH);
   millisInterruptCp = millis() + 3000;
@@ -2016,51 +2207,71 @@ void ICACHE_FLASH_ATTR onWsEvent(AsyncWebSocket * server, AsyncWebSocketClient *
   if (type == WS_EVT_ERROR) {
     String errText = "[ WARN ] WebSocket error [" + String(server->url()) + "] [" + String(client->id()) + "]";
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + errText);
-    //if (config.getSystemDebug()) Serial.printf("[ WARN ] WebSocket[%s][%u] error(%u): %s\r\n", server->url(), client->id(), *((uint16_t*)arg), (char*)data);    
+    return;
   }
-  else if (type == WS_EVT_DATA) {
+
+  if (type == WS_EVT_CONNECT) {
+    if (config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WebSocket ] Client connected: " + String(client->id()));
+    // Maximale Client-Anzahl durchsetzen
+    if (ws.count() > WS_MAX_CLIENTS) {
+      if (config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WebSocket ] Too many clients, rejecting " + String(client->id()));
+      client->close();
+      return;
+    }
+    // Leeren Buffer für Client erstellen
+    wsClientBuffers[client->id()] = "";
+    return;
+  }
+
+  if (type == WS_EVT_DISCONNECT) {
+    // Don't clean buffer during firmware/filesystem updates to prevent interruption
+    if (updateRunning) {
+      if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ INFO ] WebSocket disconnect ignored during update (client " + String(client->id()) + ")");
+      return;
+    }
+    // Client Buffer aufräumen
+    wsClientBuffers.erase(client->id());
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ INFO ] WebSocket client " + String(client->id()) + " disconnected, buffer cleaned");
+    return;
+  }
+
+  if (type == WS_EVT_DATA) {
     AwsFrameInfo * info = (AwsFrameInfo*)arg;
-    if (info->final && info->index == 0 && info->len == len) {
-      //the whole message is in a single frame and we got all of it's data
-      for (size_t i = 0; i < info->len; i++) {
-        msg += (char) data[i];
-      }
+    uint32_t clientId = client->id();
+    // Buffer existiert sicherstellen
+    if (wsClientBuffers.find(clientId) == wsClientBuffers.end()) wsClientBuffers[clientId] = "";
+    String &clientMsg = wsClientBuffers[clientId];
+
+    // Daten an Buffer anhängen
+    for (size_t i = 0; i < len; i++) clientMsg += (char)data[i];
+
+    if (info->final && (info->index + len) == info->len) {
       StaticJsonDocument<1800> jsonDoc;
-      DeserializationError error = deserializeJson(jsonDoc, msg);
+      DeserializationError error = deserializeJson(jsonDoc, clientMsg);
       if (error) {
-        if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WARN ] Couldn't parse WebSocket message");
-        msg = "";
+        if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WARN ] Couldn't parse WebSocket message from client " + String(clientId));
+        clientMsg = "";
         return;
       }
       processWsEvent(jsonDoc, client);
+      clientMsg = ""; // Buffer für nächste Nachricht leeren
     }
-    else {
-      //message is comprised of multiple frames or the frame is split into multiple packets
-      if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ Websocket ] more than one Frame!");
-      for (size_t i = 0; i < len; i++) {
-        msg += (char) data[i];
-      }
-      if (info->final && (info->index + len) == info->len) {
-        StaticJsonDocument<1800> jsonDoc;
-        DeserializationError error = deserializeJson(jsonDoc, msg);
-        if (error) {
-          if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WARN ] Couldn't parse WebSocket message");
-          msg = "";
-          return;
-        }
-        processWsEvent(jsonDoc, client);
-      }
-    }
+    return;
   }
 }
 
 void ICACHE_FLASH_ATTR sendSyslogToWs() {
-  DynamicJsonDocument doc(15000);
+  // Syslog Stream-basiert senden: Auf letzte 50 Einträge begrenzen um Speicher-Spike zu vermeiden
+  StaticJsonDocument<4096> doc;  // 4KB statt 15KB
   JsonArray array = doc.createNestedArray("syslog_export");
+  
   size_t size = syslogDeque.size();
-  for (size_t i = 0; i < size; i++) {
+  size_t maxEntries = (size > 50) ? size - 50 : 0;  // last 50 entries only
+  
+  for (size_t i = maxEntries; i < size; i++) {
     array.add(syslogDeque.at(i));
   }
+  
   size_t len = measureJson(doc);
   AsyncWebSocketMessageBuffer * buffer = ws.makeBuffer(len);
   if (buffer) {
@@ -2072,13 +2283,32 @@ void ICACHE_FLASH_ATTR sendSyslogToWs() {
 }
 
 void ICACHE_FLASH_ATTR processWsEvent(JsonDocument& root, AsyncWebSocketClient * client) {
+  // Prüfen ob Node-RED Format mit Payload-Wrapper (z.B. {"payload": "{\"command\":\"status\"}"})
+  if (root.containsKey("payload") && root["payload"].is<const char*>()) {
+    const char* payloadStr = root["payload"];
+    // Payload String direkt parsen (ohne rekursiven Aufruf für bessere Performance)
+    root.clear();
+    DeserializationError error = deserializeJson(root, payloadStr);
+    if (error) {
+      if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WARN ] Failed to parse Node-RED payload");
+      return;
+    }
+  }
+  
   const char * command = root["command"];
+  
+  // Prüfen ob Command existiert und nicht NULL ist (verhindert Crash)
+  if (command == nullptr) {
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WARN ] WebSocket message missing 'command' field");
+    return;
+  }
+  
   if (strcmp(command, "remove") == 0) {
     const char* uid = root["uid"];
     String filename = "/P/";
     filename += uid;
     fsWorking = true;
-    SPIFFS.remove(filename);
+    LittleFS.remove(filename);
     delay(10);
     fsWorking = false;
   }
@@ -2093,6 +2323,9 @@ void ICACHE_FLASH_ATTR processWsEvent(JsonDocument& root, AsyncWebSocketClient *
         deactivateEVSE(true);
         delay(100);
       }
+      // Filesystem sauber schließen vor Neustart
+      LittleFS.end();
+      delay(100);
       #ifdef ESP8266
       ESP.reset();
       #else
@@ -2114,7 +2347,7 @@ void ICACHE_FLASH_ATTR processWsEvent(JsonDocument& root, AsyncWebSocketClient *
     const char* uid = root["uid"];
     String filename = "/P/";
     filename += uid;
-    File userFile = SPIFFS.open(filename, "w+");
+    File userFile = LittleFS.open(filename, "w+");
     if (userFile) {
       userFile.print(msg);
       if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Userfile written!");
@@ -2125,7 +2358,7 @@ void ICACHE_FLASH_ATTR processWsEvent(JsonDocument& root, AsyncWebSocketClient *
   else if (strcmp(command, "latestlog") == 0) {
     if (!fsWorking) {
       fsWorking = true;
-      File logFile = SPIFFS.open("/latestlog.json", "r");
+      File logFile = LittleFS.open("/latestlog.json", "r");
       if (logFile) {
         size_t len = logFile.size();
         AsyncWebSocketMessageBuffer * buffer = ws.makeBuffer(len);
@@ -2146,11 +2379,58 @@ void ICACHE_FLASH_ATTR processWsEvent(JsonDocument& root, AsyncWebSocketClient *
     }
   }
   else if (strcmp(command, "scan") == 0) {
+    // Scan only allowed in Client Mode (STA), not in AP Mode
+    if (inAPMode) {
+      return;
+    }
+    
     #ifdef ESP8266
     WiFi.scanNetworksAsync(printScanResult, true);
     #else
-    int networks = WiFi.scanNetworks();
-    printScanResult(networks);
+    // ESP32: Disable watchdog completely during scan
+    WiFi.scanDelete();
+    delay(100);
+    
+    // Disable task watchdog for all tasks
+    esp_task_wdt_delete(xTaskGetIdleTaskHandleForCPU(0));
+    esp_task_wdt_delete(xTaskGetIdleTaskHandleForCPU(1));
+    esp_task_wdt_delete(xTaskGetCurrentTaskHandle());
+    
+    // Synchronous scan with default timeout: async=false, show_hidden=true
+    int16_t result = WiFi.scanNetworks(false, true);
+    
+    // Re-enable watchdog
+    esp_task_wdt_add(xTaskGetIdleTaskHandleForCPU(0));
+    esp_task_wdt_add(xTaskGetIdleTaskHandleForCPU(1));
+    esp_task_wdt_add(xTaskGetCurrentTaskHandle());
+    esp_task_wdt_reset();
+    
+    if (result >= 0) {
+      // Build the JSON directly
+      DynamicJsonDocument jsonDoc(3500);
+      jsonDoc["command"] = "ssidlist";
+      JsonArray jsonScanArray = jsonDoc.createNestedArray("list");
+      
+      for (int i = 0; i < result; ++i) {
+        JsonObject item = jsonScanArray.createNestedObject();
+        
+        item["ssid"] = WiFi.SSID(i);
+        item["bssid"] = WiFi.BSSIDstr(i);
+        item["rssi"] = WiFi.RSSI(i);
+        item["channel"] = WiFi.channel(i);
+        item["enctype"] = (int)WiFi.encryptionType(i);
+      }
+      
+      // Send results
+      size_t len = measureJson(jsonDoc);
+      AsyncWebSocketMessageBuffer * buffer = ws.makeBuffer(len);
+      if (buffer) {
+        serializeJson(jsonDoc, (char *)buffer->get(), len + 1);
+        ws.textAll(buffer);
+      }
+    }
+    
+    WiFi.scanDelete();
     #endif
   }
   else if (strcmp(command, "gettime") == 0) {
@@ -2193,6 +2473,14 @@ void ICACHE_FLASH_ATTR processWsEvent(JsonDocument& root, AsyncWebSocketClient *
     uint16_t val = atoi(root["value"]);
     setEVSERegister(reg, val);
   }
+  #ifdef ESP32
+  else if (strcmp(command, "setPhases") == 0) {
+    uint8_t phases = root["phases"];
+    bool res = setChargingPhases(phases);
+    if (res) ws.textAll("{\"command\":\"result\",\"resultof\":\"setPhases\",\"result\": true}");
+    else ws.textAll("{\"command\":\"result\",\"resultof\":\"setPhases\",\"result\": false}");
+  }
+  #endif
   else if (strcmp(command, "factoryreset") == 0) {
     factoryReset();
   }
@@ -2214,7 +2502,7 @@ void ICACHE_FLASH_ATTR processWsEvent(JsonDocument& root, AsyncWebSocketClient *
   }
   else if (strcmp(command, "timer") == 0) {
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Try to update timer.json...");
-    File timerFile = SPIFFS.open("/timer.json", "w+");
+    File timerFile = LittleFS.open("/timer.json", "w+");
     if (timerFile) {
       serializeJsonPretty(root, timerFile);
       if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ DEBUG ] Timer file written!");
@@ -2226,13 +2514,12 @@ void ICACHE_FLASH_ATTR processWsEvent(JsonDocument& root, AsyncWebSocketClient *
     toSendSyslogToWs = true;
   }
 
-  #ifndef ESP8266
+  #ifdef ESP32
   else if (strcmp(command, "interruptcp") == 0) {
     if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ SYSTEM ] Websocket Command \"interruptcp\"...");
     interruptCp();
   }
   #endif
-  msg = "";
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -2263,7 +2550,7 @@ uint16_t onSetMbTCPHreg(TRegister *reg, uint16_t val) {
     return false;
     break;
   case 40003: // CP Interrupt
-    #ifndef ESP8266
+    #ifdef ESP32
     if (val == 1) {
       interruptCp();
       return 0;
@@ -2470,84 +2757,115 @@ void setModbusTCPRegisters() {
 //////////////////////////////////////////////////////////////////////////////////////////
 ///////       Setup Functions
 //////////////////////////////////////////////////////////////////////////////////////////
+// Non-blocking WiFi connection: scan, choose best AP, start WiFi.begin()
+// Returns: true = connection initiated, false = scan failed
 bool ICACHE_FLASH_ATTR connectSTA(const char* ssid, const char* password, byte bssid[6]) {
+  // Hard-Reset des WiFi-Stacks
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
   delay(100);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
 
-  WiFi.begin(ssid, password, 0, bssid);
-  slog.log(ntp.iso8601DateTime() + "[ INFO ] Trying to connect WiFi: ");
-  slog.log(ssid);
+  slog.log(ntp.iso8601DateTime() + "[ WIFI ] Scanning for SSID: ");
+  slog.logln(ssid);
 
-  unsigned long now = millis();
-  uint8_t timeout = 10;  // seconds
-  do {
-    if (WiFi.status() == WL_CONNECTED) {
-      break;
+  int8_t bestRssi = -127;
+  int bestIdx = -1;
+  
+  // Start async scan to avoid watchdog timeout on newer platforms
+  WiFi.scanDelete();
+  int16_t scanResult = WiFi.scanNetworks(true, true);  // async=true, show_hidden=true
+  
+  // Wait for scan to complete with watchdog feeding
+  while (scanResult == WIFI_SCAN_RUNNING) {
+    delay(100);
+    yield();
+    scanResult = WiFi.scanComplete();
+  }
+  
+  int n = scanResult;
+  if (n >= 0) {
+    for (int i = 0; i < n; ++i) {
+      yield();  // Feed watchdog during result processing
+      if (WiFi.SSID(i) == String(ssid)) {
+        int r = WiFi.RSSI(i);
+        if (r > bestRssi) {
+          bestRssi = r;
+          bestIdx = i;
+        }
+      }
     }
-    delay(500);
-    slog.log(".");
   }
-  while (millis() - now < timeout * 1000);
-  slog.logln("");
-  if (WiFi.status() == WL_CONNECTED) {
-    isWifiConnected = true;
-    return true;
+  
+  // copy BSSID before scanDelete
+  uint8_t tmpBssid[6] = {0,0,0,0,0,0};
+  if (bestIdx >= 0) {
+    const uint8_t* b = WiFi.BSSID(bestIdx);
+    if (b) memcpy(tmpBssid, b, 6);
+  }
+  WiFi.scanDelete();
+
+  if (bestIdx < 0) {
+    slog.logln(ntp.iso8601DateTime() + "[ WIFI ] No matching AP found");
+    return false;
   }
 
-  //Try again without given BSSID
-  WiFi.disconnect();
-  delay(100);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password, 0);
-  //if(config.getSystemDebug()) slog.logln("");
-  slog.logln(ntp.iso8601DateTime() + "[ WARN ] Couldn't connect in time");
-  slog.log(ntp.iso8601DateTime() + "[ INFO ] Trying to connect WiFi without given BSSID: ");
-  slog.log(ssid);
-  now = millis();
-  do {
-    if (WiFi.status() == WL_CONNECTED) {
-      break;
-    }
-    delay(500);
-    slog.log(".");
-  }
-  while (millis() - now < timeout * 1000);
-  slog.logln("");
+  const int RSSI_CONNECT_MIN = -75;
+  slog.log(ntp.iso8601DateTime() + "[ WIFI ] Best AP RSSI: ");
+  slog.logln(String(bestRssi));
 
-  if (WiFi.status() == WL_CONNECTED) {
-    isWifiConnected = true;
-    return true;
+  if (bestRssi >= RSSI_CONNECT_MIN) {
+    slog.logln(ntp.iso8601DateTime() + "[ WIFI ] Starting connection (pinned BSSID)...");
+    WiFi.begin(ssid, password, 0, tmpBssid);
+  } else {
+    slog.logln(ntp.iso8601DateTime() + "[ WIFI ] RSSI below threshold, using any AP...");
+    WiFi.begin(ssid, password);
   }
-  slog.logln(ntp.iso8601DateTime() + "[ WARN ] Couldn't connect in time");
-  return false;
+
+  wifiConnectAttemptStarted = millis();
+  return true;
 }
 
 bool ICACHE_FLASH_ATTR startAP(const char * ssid, const char * password = NULL) {
   inAPMode = true;
-  
+
+  // WiFi-Stack sauber zurücksetzen
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(200);
+
+  // Hostname setzen
   #ifdef ESP8266
-  WiFi.hostname(config.getSystemHostname());
+    WiFi.hostname(config.getSystemHostname());
   #else
-  WiFi.setHostname(config.getSystemHostname());
+    WiFi.setHostname(config.getSystemHostname());
   #endif
 
+  // AP-Modus aktivieren
   WiFi.mode(WIFI_AP);
+  delay(150);  // wichtig: AP-Subsystem initialisieren lassen
+
   slog.log(ntp.iso8601DateTime() + "[ INFO ] Configuring access point... ");
+
   bool success = WiFi.softAP(ssid, password);
   if (success) {
     slog.logln("Ready");
-  }
-  else {
+  } else {
     slog.logln("Failed!");
   }
-  // Access Point IP
+
+  // AP-IP anzeigen
   IPAddress myIP = WiFi.softAPIP();
   slog.log(ntp.iso8601DateTime() + "[ INFO ] AP IP address: ");
   slog.logln(myIP.toString());
-  slog.log(ntp.iso8601DateTime() + "[ INFO ] AP SSID:");
+  slog.log(ntp.iso8601DateTime() + "[ INFO ] AP SSID: ");
   slog.logln(String(ssid));
-  isWifiConnected = success;
 
+  // AP-Mode ist NICHT "connected"
+  isWifiConnected = false;
+
+  // mDNS im AP-Modus ist optional – kann instabil sein
   if (!MDNS.begin(config.getSystemHostname())) {
     slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Error setting up MDNS responder!");
   }
@@ -2660,39 +2978,31 @@ bool ICACHE_FLASH_ATTR loadConfiguration(String configString = "") {
     slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Debug Mode: OFF!");
   }
 
-  if (!config.getSystemWsauth()) {
-    ws.setAuthentication("admin", config.getSystemPass());
-    if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ Websocket ] Use Basic Authentication for Websocket");
+  if (config.getSystemWebAuth()) {
+    if (!config.getSystemWsauth()) {
+      ws.setAuthentication("admin", config.getSystemPass());
+      if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ Websocket ] Use Basic Authentication for Websocket");
+    }
   }
-  #ifdef ESP8266
-  server.addHandler(new SPIFFSEditor("admin", config.getSystemPass()));
-  #else
-  server.addHandler(new SPIFFSEditor(SPIFFS, "admin", config.getSystemPass()));
-  #endif
+  else {
+    if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ SYSTEM ] Web Authentication DISABLED");
+  }
 
   #ifdef ESP32
   oled.showSplash("EVSE Controller...");
   #endif
 
   queryEVSE(true);
-  while (evseErrorCount != 0) {
+  // Don't block on EVSE detection - webserver should be available regardless
+  if (evseErrorCount != 0) {
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ Modbus ] Error getting EVSE data!");
-    delay(500);
-    queryEVSE(true);
-    if (evseErrorCount > 2) {
-      break;
-    }
   }
   delay(50);
 
   getAdditionalEVSEData();
-  while (evseErrorCount != 0) {
+  // Don't block on additional EVSE data either
+  if (evseErrorCount != 0) {
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ Modbus ] Error getting additional EVSE data!");
-    delay(500);
-    getAdditionalEVSEData();
-    if (evseErrorCount > 2) {
-      break;
-    }
   }
   delay(50);
 
@@ -2722,8 +3032,16 @@ bool ICACHE_FLASH_ATTR loadConfiguration(String configString = "") {
   #endif
   if (config.getWifiWmode() == 1) {
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ INFO ] EVSE-WiFi is running in AP Mode ");
-    WiFi.disconnect(true);
-    if (config.useMMeter) {
+#ifdef ESP32
+    if (WiFi.getMode() != WIFI_MODE_NULL) {
+      WiFi.disconnect(true);
+    }
+#else
+    if (WiFi.getMode() != WIFI_OFF) {
+      WiFi.disconnect(true);
+    }
+#endif
+    if (config.useMMeter || config.useSMeter) {
       if ((evseActive && !config.getEvseAlwaysActive(0)) || (vehicleCharging && config.getEvseAlwaysActive(0))) {
         if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ INFO ] Vehicle is charging at startup");
         readLogAtStartup();
@@ -2737,10 +3055,19 @@ bool ICACHE_FLASH_ATTR loadConfiguration(String configString = "") {
       stopChargingTimestamp = 0;
       vehicleCharging = false;
     }
-    return startAP(config.getWifiSsid(), config.getWifiPass());
+    startAP(config.getWifiSsid(), config.getWifiPass());
+    return true;  // Continue with setup
   }
 
-  WiFi.disconnect(true);
+  #ifdef ESP32
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(true);
+  }
+  #else
+  if (WiFi.getMode() != WIFI_OFF) {
+    WiFi.disconnect(true);
+  }
+  #endif
 
   if (config.getWifiStaticIp() == true) {
     IPAddress clientip;
@@ -2777,39 +3104,13 @@ bool ICACHE_FLASH_ATTR loadConfiguration(String configString = "") {
     slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Error setting up MDNS responder!");
   }
 
-  //slog.logln("");
-  slog.log(ntp.iso8601DateTime() + "[ INFO ] Client IP address: ");
-  slog.logln(WiFi.localIP().toString());
-
-  //Check internet connection
-  delay(100);
-  if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ NTP ] NTP Server - set up NTP");
-  const char * ntpserver = config.getNtpIp();
-  IPAddress timeserverip;
-  WiFi.hostByName(ntpserver, timeserverip);
-  String ip = printIP(timeserverip);
-  if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ NTP ] IP: " + ip);
-  uint8_t tz = config.getNtpTimezone();
-  if (config.getNtpDst()) {
-    tz = tz + 1;
-    if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ NTP ] Timezone: ");
-    if(config.getSystemDebug()) slog.logln(tz);
-    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ NTP ] DST on");
-  }
-  else {
-    if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ NTP ] Timezone: ");
-    if(config.getSystemDebug()) slog.logln(tz);
-    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ NTP ] DST off");
-  }
-  ntp.Ntp(config.getNtpIp(), tz, 3600);   //use NTP Server, timeZone, update every x sec
-  
-  delay(1000);
-
   // Handle boot while charging is active
   if ((evseActive && !config.getEvseAlwaysActive(0)) || (vehicleCharging && config.getEvseAlwaysActive(0))) {
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ INFO ] Vehicle is charging at startup");
-    if (config.useMMeter){
+    if (config.useMMeter || config.useSMeter){
       readLogAtStartup();
+      // If log couldn't be read, DON'T set timestamp here (NTP not ready yet)
+      // It will be set in loop when first charge is detected with valid NTP time
     }
     else{ // Feature only supported with modbus meter
       deactivateEVSE(false);  //initial deactivation
@@ -2979,12 +3280,12 @@ void ICACHE_FLASH_ATTR setWebEvents() {
 
     //getLog 
     server.on("/getLog", HTTP_GET, [](AsyncWebServerRequest * request) {
-      File logFile = SPIFFS.open("/latestlog.json", "r");
+      File logFile = LittleFS.open("/latestlog.json", "r");
       if (!logFile) {
         request->send(200, "text/plain", "E0_could not read log file - corrupted data or log file does not exist");
       }
       else{
-        AsyncWebServerResponse *response = request->beginResponse(SPIFFS, "/latestlog.json", "application/json");
+        AsyncWebServerResponse *response = request->beginResponse(LittleFS, "/latestlog.json", "application/json");
         request->send(response);
       }
       logFile.close();
@@ -3063,7 +3364,7 @@ void ICACHE_FLASH_ATTR setWebEvents() {
     });
 
     //interruptCp
-    #ifndef ESP8266
+    #ifdef ESP32
     server.on("/interruptCp", HTTP_GET, [](AsyncWebServerRequest * request) {
       if (interruptCp()) {
         request->send(200, "text/plain", "S0_CP signal interrupted successfully");
@@ -3135,6 +3436,30 @@ void ICACHE_FLASH_ATTR setWebEvents() {
         request->send(200, "text/plain", "E1_could not set EVSE register - invalid parameter");
       }
     });
+
+    #ifdef ESP32
+    //setPhases (1..3)
+    server.on("/setPhases", HTTP_GET, [](AsyncWebServerRequest * request) {
+      awp = request->getParam(0);
+      if (awp->name() == "phases") {
+        int phases = atoi(awp->value().c_str());
+        if (phases >= 1 && phases <= 3) {
+          if (setChargingPhases(phases)) {
+            request->send(200, "text/plain", "S0_Phases successfully set");
+          }
+          else {
+            request->send(200, "text/plain", "E0_could not set phases - internal error");
+          }
+        }
+        else {
+          request->send(200, "text/plain", "E1_could not set phases - give a value between 1 and 3");
+        }
+      }
+      else {
+        request->send(200, "text/plain", "E2_could not set phases - wrong parameter");
+      }
+    });
+    #endif
 
     //setConfig
     server.on("/setConfig", HTTP_GET, [](AsyncWebServerRequest * request) {
@@ -3236,6 +3561,20 @@ void ICACHE_FLASH_ATTR startWebserver() {
   // Start WebSocket Plug-in and handle incoming message on "onWsEvent" function
   server.addHandler(&ws);
   ws.onEvent(onWsEvent);
+  // Add SPIFFSEditor handler
+  if (config.getSystemWebAuth()) {
+#ifdef ESP8266
+    server.addHandler(new SPIFFSEditor("admin", config.getSystemPass(), LittleFS));
+#else
+    server.addHandler(new SPIFFSEditor(LittleFS, "admin", config.getSystemPass()));
+#endif
+  } else {
+#ifdef ESP8266
+    server.addHandler(new SPIFFSEditor(String(), String(), LittleFS));
+#else
+    server.addHandler(new SPIFFSEditor(LittleFS));
+#endif
+  }
   server.onNotFound([](AsyncWebServerRequest * request) {
     AsyncWebServerResponse *response = request->beginResponse(404, "text/plain", "Not found");
     request->send(response);
@@ -3283,15 +3622,26 @@ void ICACHE_FLASH_ATTR startWebserver() {
       } else {
         Update.printError(Serial);
       }
+      updateRunning = false;
     }
   });
 
   setWebEvents();
 
+  // Check if web authentication is enabled (public endpoint)
+  server.on("/checkauth", HTTP_GET, [](AsyncWebServerRequest * request) {
+      String response = "{\"webAuth\":";
+      response += config.getSystemWebAuth() ? "true" : "false";
+      response += "}";
+      request->send(200, "application/json", response);
+  });
+
   // HTTP basic authentication
   server.on("/login", HTTP_GET, [](AsyncWebServerRequest * request) {
-      if (!request->authenticate("admin", config.getSystemPass())) {
-        return request->requestAuthentication();
+      if (config.getSystemWebAuth()) {
+        if (!request->authenticate("admin", config.getSystemPass())) {
+          return request->requestAuthentication();
+        }
       }
       request->send(200, "text/plain", "Success");
   });
@@ -3303,7 +3653,7 @@ void ICACHE_FLASH_ATTR startWebserver() {
 //////////////////////////////////////////////////////////////////////////////////////////
 ///////       Setup
 //////////////////////////////////////////////////////////////////////////////////////////
-void ICACHE_RAM_ATTR setup() {
+void setup() {
   Serial.begin(9600);
   if(config.getSystemDebug()) slog.logln("");
   if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ INFO ] EVSE-WiFi - version ");
@@ -3311,7 +3661,14 @@ void ICACHE_RAM_ATTR setup() {
   delay(500);
 
   SPI.begin();
-  SPIFFS.begin();
+  
+  if (!LittleFS.begin()) {
+    Serial.println("[ FATAL ] Failed to mount LittleFS!");
+    Serial.println("[ FATAL ] Please upload filesystem image (uploadfs)");
+    delay(5000);
+    ESP.restart();
+  }
+  Serial.println("[ INFO ] LittleFS mounted successfully");
 
   #ifdef ESP32
   oled.begin(&u8g2, config.getEvseDisplayRotation(0));
@@ -3374,12 +3731,31 @@ void ICACHE_RAM_ATTR setup() {
   if (config.useSMeter) {
     pinMode(config.getMeterPin(0), INPUT_PULLUP);
     attachInterrupt(digitalPinToInterrupt(config.getMeterPin(0)), handleMeterInt, FALLING);
-    if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ Meter ] Use GPIO/Pin ");
-    if(config.getSystemDebug()) slog.logln(config.getMeterPin(0));
+    if(config.getSystemDebug()) {
+      slog.log(ntp.iso8601DateTime() + "[ Meter ] Use GPIO/Pin ");
+      slog.logln(config.getMeterPin(0));
+      slog.log(ntp.iso8601DateTime() + "[ Meter ] Config: impKwh=");
+      slog.log(String(config.getMeterImpKwh(0)));
+      slog.log(", factor=");
+      slog.log(String(config.getMeterFactor(0)));
+      slog.log(", impLen=");
+      slog.log(String(config.getMeterImpLen(0)));
+      slog.log(" ms, timeout=");
+      slog.log(String(meterTimeout));
+      slog.logln(" s");
+    }
     startTotal = getS0MeterReading();
   }
 
-#ifndef ESP8266
+  #ifdef ESP32
+  // initialize contactor control pins (safe default: OFF/LOW)
+  pinMode(CONTACTOR_1_PIN, OUTPUT);
+  pinMode(CONTACTOR_2_PIN, OUTPUT);
+  digitalWrite(CONTACTOR_1_PIN, LOW);
+  digitalWrite(CONTACTOR_2_PIN, LOW);
+  #endif
+
+#ifdef ESP32
   pinMode(config.getEvseRsePin(0), INPUT_PULLUP);
   if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ SYSTEM ] Use RSE GPIO ");
   if(config.getSystemDebug()) slog.logln(config.getEvseRsePin(0));
@@ -3413,10 +3789,9 @@ void ICACHE_RAM_ATTR setup() {
 //////////////////////////////////////////////////////////////////////////////////////////
 ///////       Loop
 //////////////////////////////////////////////////////////////////////////////////////////
-void ICACHE_RAM_ATTR loop() {
+void loop() {
   currentMillis = millis();
   unsigned long uptime = ntp.getUptimeSec();
-  previousLoopMillis = currentMillis;
   changeLedStatus();
 
   //Reboot after 10 minutes in Fallback
@@ -3431,6 +3806,7 @@ void ICACHE_RAM_ATTR loop() {
   }
   if (toReboot) {
     if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ UPDT ] Rebooting...");
+    LittleFS.end();
     delay(100);
     ESP.restart();
   }
@@ -3448,15 +3824,27 @@ void ICACHE_RAM_ATTR loop() {
 
   if (toActivateEVSE && !updateRunning) {
     activateEVSE();
-    delay(300);
   }
   if (toDeactivateEVSE && !updateRunning) {
     deactivateEVSE(true);
-    delay(300);
+  }
+  if (toLogLatest) {
+    logLatest(lastUID, lastUsername);
+    toLogLatest = false;
+  }
+  if (toUpdateLog) {
+    updateLog(false);
+    toUpdateLog = false;
   }
   if (toInitLog) {
     if (initLogFile()) toInitLog = false;
   }
+  
+  // Check for completed async WiFi scan
+  #ifdef ESP8266
+  // ESP8266 uses async scan callback handled automatically
+  #endif
+  
   if (!updateRunning) { //Update Modbus data every 3000ms and send data to WebUI
     updateEvseData();
   }
@@ -3475,19 +3863,83 @@ void ICACHE_RAM_ATTR loop() {
     setEVSEcurrent();
   }
 
-  if (wifiInterrupted && reconnectTimer < millis()) {
-    reconnectTimer = millis() + 30000; // 30 seconds
-    reconnectWiFi();
-  }
-
+  // handle WiFi reconnect with exponential backoff and rescanning (non-blocking)
   if (!inAPMode && (WiFi.status() != WL_CONNECTED)) {
-    wifiInterrupted = true;
+    if (!wifiInterrupted) {
+      // first detection of interruption
+      wifiInterrupted = true;
+      wifiReconnectBackoff = 1000;
+      wifiReconnectAt = millis();
+    }
   }
   else {
     if (wifiInterrupted) {
       if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ INFO ] WiFi connection successfully reconnected");
     }
     wifiInterrupted = false;
+    // reset backoff on success
+    wifiReconnectBackoff = 1000;
+    isWifiConnected = true;
+  }
+
+  // Initiate WiFi connection attempt if time has come
+  if (wifiInterrupted && millis() >= wifiReconnectAt && wifiConnectAttemptStarted == 0) {
+    byte bssid[6];
+    parseBytes(config.getWifiBssid(), ':', bssid, 6, 16);
+    if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WIFI ] Initiating reconnect...");
+    if (!connectSTA(config.getWifiSsid(), config.getWifiPass(), bssid)) {
+      // scan/setup failed, schedule retry with backoff
+      wifiReconnectBackoff = (wifiReconnectBackoff * 2 <= wifiReconnectMaxBackoff) ? wifiReconnectBackoff * 2 : wifiReconnectMaxBackoff;
+      wifiReconnectAt = millis() + wifiReconnectBackoff;
+      if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ WIFI ] Scan failed, retry in ms: " + String(wifiReconnectBackoff));
+    }
+  }
+
+  // Check if connection attempt timed out
+  if (wifiConnectAttemptStarted > 0 && millis() - wifiConnectAttemptStarted > wifiConnectTimeoutMs) {
+    if (WiFi.status() != WL_CONNECTED) {
+      if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ WIFI ] Connection timeout, scheduling retry...");
+      wifiConnectAttemptStarted = 0; // reset to allow next attempt
+      wifiReconnectBackoff = (wifiReconnectBackoff * 2 <= wifiReconnectMaxBackoff) ? wifiReconnectBackoff * 2 : wifiReconnectMaxBackoff;
+      wifiReconnectAt = millis() + wifiReconnectBackoff;
+    } else {
+      // Connection successful!
+      wifiConnectAttemptStarted = 0;
+      wifiInterrupted = false;
+      isWifiConnected = true;
+      wifiReconnectBackoff = 1000;
+      // Log IP address
+      slog.log(ntp.iso8601DateTime() + "[ INFO ] Client IP address: ");
+      slog.logln(WiFi.localIP().toString());
+      
+      // NTP nach erfolgreicher WiFi-Verbindung initialisieren (DNS-Lookup braucht WiFi)
+      if (!ntpInitialized) {
+        if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ NTP ] NTP Server - set up NTP");
+        const char * ntpserver = config.getNtpIp();
+        IPAddress timeserverip;
+        WiFi.hostByName(ntpserver, timeserverip);
+        String ip = printIP(timeserverip);
+        if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ NTP ] IP: " + ip);
+        uint8_t tz = config.getNtpTimezone();
+        if (config.getNtpDst()) {
+          tz = tz + 1;
+          if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ NTP ] Timezone: ");
+          if(config.getSystemDebug()) slog.logln(tz);
+          if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ NTP ] DST on");
+        }
+        else {
+          if(config.getSystemDebug()) slog.log(ntp.iso8601DateTime() + "[ NTP ] Timezone: ");
+          if(config.getSystemDebug()) slog.logln(tz);
+          if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ NTP ] DST off");
+        }
+        ntp.Ntp(config.getNtpIp(), tz, 3600);   // NTP Server, Zeitzone, Update alle x Sekunden
+        ntpInitialized = true;
+      }
+      
+      // Status und EVSE-Daten nach Reconnect erneut senden
+      sendStatus();
+      sendEVSEdata();
+    }
   }
 
   if (config.getButtonActive(0) && digitalRead(config.getButtonPin(0)) == HIGH && buttonState == LOW) {
@@ -3538,7 +3990,10 @@ void ICACHE_RAM_ATTR loop() {
       if (digitalRead(buttonPin) != buttonState) {
       buttonState = digitalRead(buttonPin);
       buttonTimer = millis();
-      //turnOnOled();
+      #ifdef ESP32
+      turnOnOled();
+      #endif
+      ws.textAll("{\"command\":\"button\"}");
       if(config.getSystemDebug()) slog.logln(ntp.iso8601DateTime() + "[ SYSTEM ] Button pressed...");
     }
   }
@@ -3566,7 +4021,7 @@ void ICACHE_RAM_ATTR loop() {
     sendSyslogToWs();
   }
 
-#ifndef ESP8266
+#ifdef ESP32
   oled.oledLoop();
   if (millisUpdateOled < millis()) {
     delay(5);

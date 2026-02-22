@@ -1,0 +1,19 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Build (custom)",
+			"type": "shell",
+			"command": "platformio.exe",
+			"args": [
+				"run",
+				"--environment",
+				"custom"
+			],
+			"problemMatcher": [
+				"$gcc"
+			],
+			"group": "build"
+		}
+	]
+}

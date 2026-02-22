@@ -74,15 +74,15 @@ scanResult ICACHE_FLASH_ATTR EvseWiFiRfid::readPicc() {
     String type = mfrc522.PICC_GetTypeName(piccType);
     res.type = type;
   
-    //SPIFFS.begin();
+    //LittleFS.begin();
     int AccType = 0;
     String filename = "/P/";
     filename += res.uid;
-    File rfidFile = SPIFFS.open(filename, "r");
+    File rfidFile = LittleFS.open(filename, "r");
     #ifdef ESP8266
     if (rfidFile)  // Known PICC
     #else
-    if (SPIFFS.exists(filename)) 
+    if (LittleFS.exists(filename)) 
     #endif
     {
       res.known = true;
@@ -121,7 +121,7 @@ scanResult ICACHE_FLASH_ATTR EvseWiFiRfid::readPicc() {
       if (this->debug) this->slog->logln(" = unknown PICC");
     }
     rfidFile.close();
-    //SPIFFS.end();
+    //LittleFS.end();
 
  return res;
 }
@@ -133,11 +133,11 @@ DynamicJsonDocument ICACHE_FLASH_ATTR EvseWiFiRfid::getUserList(int page) {
   jsonDoc["command"] = "userlist";
   jsonDoc["page"] = page;
   JsonArray users = jsonDoc.createNestedArray("list");
-  //SPIFFS.begin();
+  //LittleFS.begin();
   #ifdef ESP8266
-  Dir dir = SPIFFS.openDir("/P/");
+  Dir dir = LittleFS.openDir("/P/");
   #else
-  File dir = SPIFFS.open("/P");
+  File dir = LittleFS.open("/P");
   #endif
   int first = (page - 1) * 15;
   int last = page * 15;
@@ -152,10 +152,10 @@ DynamicJsonDocument ICACHE_FLASH_ATTR EvseWiFiRfid::getUserList(int page) {
       JsonObject item = users.createNestedObject();
       #ifdef ESP8266
       String uid = dir.fileName();
-      File f = SPIFFS.open(dir.fileName(), "r");
+      File f = LittleFS.open(dir.fileName(), "r");
       #else
       String uid = file.name();
-      File f = SPIFFS.open(file.name(), "r");
+      File f = LittleFS.open(file.name(), "r");
       #endif
       uid.remove(0, 3);
       item["uid"] = uid;
@@ -181,7 +181,7 @@ DynamicJsonDocument ICACHE_FLASH_ATTR EvseWiFiRfid::getUserList(int page) {
   #ifndef ESP8266
   file.close();
   #endif
-  //SPIFFS.end();
+  //LittleFS.end();
   serializeJson(jsonDoc, Serial);
   float pages = i / 15.0;
   jsonDoc["haspages"] = ceil(pages);

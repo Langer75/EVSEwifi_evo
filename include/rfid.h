@@ -9,8 +9,10 @@
 
 #ifdef ESP8266
 #include <FS.h>
+#include <LittleFS.h>
 #else
-#include <SPIFFS.h>
+#include <LITTLEFS.h>
+#define LittleFS LITTLEFS
 #endif
 
 struct scanResult {

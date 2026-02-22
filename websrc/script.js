@@ -9,6 +9,7 @@ var timeoutInterval;
 var inApMode = false;
 var timerRefreshStats;
 var highResolution = false;
+var evseRemoteControlled = false;
 
 //EVSE Control
 var pp_limit;
@@ -53,7 +54,30 @@ var fwUpdateIndex = 0;
 var refreshSeconds;
 
 window.onload = function () {
+  checkAuthRequired();
+}
 
+function checkAuthRequired() {
+  var xhr = new XMLHttpRequest();
+  xhr.open("GET", "/checkauth", true);
+  xhr.onload = function (e) {
+    if (xhr.readyState === 4 && xhr.status === 200) {
+      try {
+        var response = JSON.parse(xhr.responseText);
+        if (response.webAuth === false) {
+          // Web authentication disabled, skip login
+          window.location.hash = "";
+          wsConnect();
+        } else {
+          // Web authentication enabled, show login form
+          document.getElementById("loginContent").style.display = "block";
+        }
+      } catch (e) {
+        console.error("Error parsing checkauth response", e);
+      }
+    }
+  };
+  xhr.send(null);
 }
 
 //Script data for EVSE Control
@@ -170,6 +194,18 @@ function listEVSEData(obj) {
       document.getElementById("successRemoteHeartbeat").style.display = "block";
     }
   }
+  // display configured phases
+  if (typeof obj.evse_phases !== 'undefined') {
+    document.getElementById("evse_phases").innerHTML = obj.evse_phases + "-ph";
+    // Ensure phases row is visible
+    const phasesRow = document.querySelector('tr[onclick*="showPhasesModal"]');
+    if (phasesRow) {
+      phasesRow.style.display = 'table-row';
+      phasesRow.style.visibility = 'visible';
+      phasesRow.style.opacity = '1';
+    }
+  }
+  evseRemoteControlled = !!obj.evse_remote_controlled;
 
 }
 function handleSlider(value) {
@@ -192,6 +228,72 @@ function setEVSECurrent() {
 }
 function abortCurrentModal() {
   currentModalOpen = false;
+}
+function showPhasesModal() {
+  if (vehicleCharging) {
+    alert(translate('ec_phases_charging_dis') || 'Phase switching disabled during active charging');
+    return;
+  }
+  // highlight current phase button
+  var cur = 3;
+  try {
+    var txt = document.getElementById('evse_phases').innerText || document.getElementById('evse_phases').textContent;
+    // Extract number from "X-ph" format
+    if (txt) {
+      var match = txt.match(/^(\d+)/);
+      cur = match ? parseInt(match[1]) : 3;
+    }
+    if (isNaN(cur)) cur = 3;
+  } catch (e) { cur = 3; }
+  for (var i = 1; i <= 3; i++) {
+    var b = document.getElementById('phasesBtn' + i);
+    if (!b) continue;
+    b.classList.remove('btn-primary');
+    b.classList.add('btn-default');
+  }
+  var activeBtn = document.getElementById('phasesBtn' + cur);
+  if (activeBtn) {
+    activeBtn.classList.remove('btn-default');
+    activeBtn.classList.add('btn-primary');
+  }
+  $('#phasesModal').modal('show');
+}
+
+function setPhases(phases) {
+  // prefer websocket
+  var payload = { command: 'setPhases', phases: phases };
+  try {
+    if (websock && websock.readyState === 1) {
+      websock.send(JSON.stringify(payload));
+    }
+    else {
+      // fallback to HTTP GET
+      fetch('/setPhases?phases=' + encodeURIComponent(phases)).then(function (resp) {
+        return resp.text();
+      }).then(function (txt) {
+        console.log('setPhases response: ' + txt);
+      }).catch(function (err) {
+        console.error('setPhases error', err);
+      });
+    }
+  }
+  catch (e) {
+    console.error('setPhases exception', e);
+  }
+  document.getElementById('evse_phases').innerHTML = phases + '-ph';
+  // update modal button highlight
+  for (var i = 1; i <= 3; i++) {
+    var b = document.getElementById('phasesBtn' + i);
+    if (!b) continue;
+    b.classList.remove('btn-primary');
+    b.classList.add('btn-default');
+  }
+  var sel = document.getElementById('phasesBtn' + phases);
+  if (sel) {
+    sel.classList.remove('btn-default');
+    sel.classList.add('btn-primary');
+  }
+  $('#phasesModal').modal('hide');
 }
 function activateEVSE() {
   if (document.getElementById("buttonActivate").className.includes("disabled") === false) {
@@ -824,6 +926,12 @@ function listCONF(obj) {
   document.getElementById("hostname").value = obj.system.hostnm;
   document.getElementById("adminpwd").value = obj.system.adminpwd;
   document.getElementById("cadminpwd").value = obj.system.adminpwd;
+  if (obj.system.hasOwnProperty("webAuth")) {
+    document.getElementById("webauth").checked = obj.system.webAuth;
+  }
+  else {
+    document.getElementById("webauth").checked = true;
+  }
   document.getElementById("checkboxSafari").checked = obj.system.wsauth;
   document.getElementById("checkboxDebug").checked = obj.system.debug;
   document.getElementById("maxinstall").value = obj.system.maxinstall;
@@ -1226,6 +1334,7 @@ function saveConf() {
 
   datatosend.system.hostnm = document.getElementById("hostname").value;
   datatosend.system.adminpwd = a;
+  datatosend.system.webAuth = document.getElementById("webauth").checked;
   datatosend.system.wsauth = document.getElementById("checkboxSafari").checked;
   datatosend.system.debug = document.getElementById("checkboxDebug").checked;
   datatosend.system.maxinstall = parseInt(document.getElementById("maxinstall").value);
@@ -1837,7 +1946,21 @@ function socketMessageListener(evt) {
       langMap = lang_en;
       language = "en";
     }
-    translateAll();
+    // Ensure the table row for phases is visible and filled
+    try {
+      translateAll();
+      // Manually ensure phases row is visible/hidden based on platform
+      const phasesRow = document.querySelector('tr[onclick*="showPhasesModal"]');
+      if (phasesRow) {
+        if (hw_rev === "ESP8266") {
+          phasesRow.style.display = 'none'; // ESP8266 has no phase switching
+        } else {
+          phasesRow.style.display = 'table-row'; // ESP32 supports phase switching
+        }
+      }
+    } catch(e) {
+      console.error('Error translating all or showing phases row:', e);
+    }
     opmode = obj.opmode;
     highResolution = obj.highResolution;
 
@@ -1936,6 +2059,7 @@ function login() {
   xhr.onload = function (e) {
     if (xhr.readyState === 4) {
       if (xhr.status === 200) {
+        window.location.hash = "";
         wsConnect();
       } else {
         alert("Incorrect password!");

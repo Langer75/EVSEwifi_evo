@@ -4,10 +4,18 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 
+#ifdef ESP32
+#include <LITTLEFS.h>
+#define LittleFS LITTLEFS
+#else
+#include <LittleFS.h>
+#endif
+
 #ifdef ESP8266
 #include <FS.h>
+#include <LittleFS.h>
 #else
-#include <SPIFFS.h>
+#include <LittleFS.h>
 #endif
 
 #define ACTUAL_CONFIG_VERSION 1
@@ -57,6 +65,7 @@ struct s_systemConfig {
     const char* hostnm;
     const char* language;
     const char* adminpwd;
+    bool webAuth;
     bool wsauth;
     bool debug;
     bool disfbreboot;
@@ -114,7 +123,7 @@ public:
     float ICACHE_FLASH_ATTR getMeterEnergyPrice(uint8_t meterId);
     uint8_t ICACHE_FLASH_ATTR getMeterPin(uint8_t meterId);
     uint16_t ICACHE_FLASH_ATTR getMeterImpKwh(uint8_t meterId);
-    uint16_t ICACHE_RAM_ATTR getMeterImpLen(uint8_t meterId);
+    uint16_t getMeterImpLen(uint8_t meterId);
     uint8_t ICACHE_FLASH_ATTR getMeterPhaseCount(uint8_t meterId);
     uint8_t ICACHE_FLASH_ATTR getMeterFactor(uint8_t meterId);
     bool useSMeter;
@@ -141,6 +150,7 @@ public:
     const char * ICACHE_FLASH_ATTR getSystemHostname();
     const char * ICACHE_FLASH_ATTR getSystemLanguage();
     const char * ICACHE_FLASH_ATTR getSystemPass();
+    bool ICACHE_FLASH_ATTR getSystemWebAuth();
     bool ICACHE_FLASH_ATTR getSystemWsauth();
     bool ICACHE_FLASH_ATTR getSystemDebug();
     bool ICACHE_FLASH_ATTR getSystemDisableFallbackReboot();
