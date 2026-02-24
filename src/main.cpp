@@ -58,15 +58,15 @@
 
 // Platform-specific WiFi mode checks handled inline where needed
 
-uint8_t sw_min = 3; //Firmware Minor Version
-uint8_t sw_rev = 2; //Firmware Revision
+uint8_t sw_min = 0; //Firmware Minor Version
+uint8_t sw_rev = 0; //Firmware Revision
 String sw_add = "";
 
 #ifdef ESP8266
 uint8_t sw_maj = 1; //Firmware Major Version
 String swVersion = String(sw_maj) + "." + String(sw_min) + "." + String(sw_rev) + sw_add;
 #else
-uint8_t sw_maj = 2; //Firmware Major Version
+uint8_t sw_maj = 3; //Firmware Major Version
 String swVersion = String(sw_maj) + "." + String(sw_min) + "." + String(sw_rev) + sw_add;
 #endif
 
