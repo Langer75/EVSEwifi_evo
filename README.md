@@ -1,19 +1,14 @@
-# SimpleEVSE-WiFi
+# EVSEwifi evo
 
-💬 [German version](https://www.evse-wifi.de/dokumentation/)
+This version 3.x is based on SimpleEVSE-Wifi project from curtrod. I made some improvements, e.g. better WiFi connectivity, S0 meter reading, LittleFS filesystem, 1-,2- or 3-phase switching, Websocket control or "no password" option for web interface. Find a complete list in FEATURE_COMPARISON.md. This version runs more stable and does less resets after 1-2 days. But I only tested the ESP32 version. Please let me know, if you find some issues. I did not adapt the further content of the readme. Feel free to use it but use it on your own risk. I will be not responsible for any damage while using this version.
 
-💾 [Latest Downloads, News and Changelogs (german)](https://www.evse-wifi.de/)
 
 ## Attention:
-This file describes the structure of EVSE-WiFi in version 1.x.x and is only valid for the ESP8266. For the use of EVSE-WiFi 2.0 (based on ESP32) it is recommended to use the dedicated hardware 'EVSE-WiFi 2.0 Base'. You can find further information on www.evse-wifi.de. The EVSE-WiFi 2.0 Base Module can be bought [here](https://www.evse-wifi.de/produkt/evse-wifi-2-0-base/).
+This file describes the structure of EVSE-WiFi in version 1.x.x and is only valid for the ESP8266. For the use of EVSE-WiFi 2.0 (based on ESP32) this fork can be flashed to an ESP32 with 4MB flash.
 
 ## Introduction
 
 EVSE-WiFi brings WiFi functionality to your EVSE WB/DIN to control your Charging Station very easy. It uses an ESP8266 to communicate with the EVSE WB charging controller via ModBus (UART) and offers a web interface to control nearly everything. Optional there is a possibility to connect an impulse meter via S0 or a Modbus meter (RS485-TTL Adapter is required) and an RFID reader to detect valid RFID tags.
-
-If you want to support this project, I would be very happy about a donation.
-
-[![Donate](https://img.shields.io/badge/Donate-PayPal-green.svg)](https://www.paypal.me/evsewifi)
 
 ## Main Features
 
@@ -35,7 +30,7 @@ If you want to support this project, I would be very happy about a donation.
 
 If you do not have the time and desire to flash an ESP module and customize the libraries, you can also purchase the already prepared module in the shop with all wires and additional Hardware you need.
 
-[EVSE-WiFi 2.0 Base Module](https://www.evse-wifi.de/produkt/evse-wifi-2-0-base/)
+[EVSE-WiFi 2.0 Base Module](https://shop.evse-wifi.de/produkt/evse-wifi-2-0-base/)
 
 ## Preview
 
